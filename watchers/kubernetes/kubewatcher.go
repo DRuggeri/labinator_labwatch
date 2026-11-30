@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
@@ -140,14 +141,22 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 			podInformer := factory.Core().V1().Pods().Informer()
 			podInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 				AddFunc: func(obj interface{}) {
-					pod := obj.(*corev1.Pod)
+					pod, ok := obj.(*corev1.Pod)
+					if !ok {
+						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T"))
+						return
+					}
 					p := podToStatus(pod)
 					w.log.Debug("pod added", "name", p.PodName, "node", p.Node, "status", p.Status)
 					kubeStatus.Pods[p.PodName] = p
 					sendStatus()
 				},
 				UpdateFunc: func(oldObj, newObj interface{}) {
-					pod := newObj.(*corev1.Pod)
+					pod, ok := newObj.(*corev1.Pod)
+					if !ok {
+						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T"))
+						return
+					}
 					p := podToStatus(pod)
 					if o, ok := kubeStatus.Pods[p.PodName]; !ok || o.Status != p.Status || o.Node != p.Node {
 						w.log.Debug("pod updated", "name", p.PodName, "node", p.Node, "status", p.Status)
@@ -156,7 +165,11 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 					}
 				},
 				DeleteFunc: func(obj interface{}) {
-					pod := obj.(*corev1.Pod)
+					pod, ok := obj.(*corev1.Pod)
+					if !ok {
+						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T"))
+						return
+					}
 					p := podToStatus(pod)
 					w.log.Debug("pod deleted", "name", p.PodName, "node", p.Node, "status", p.Status)
 					delete(kubeStatus.Pods, p.PodName)
@@ -168,14 +181,22 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 			nodeInformer := factory.Core().V1().Nodes().Informer()
 			nodeInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 				AddFunc: func(obj interface{}) {
-					node := obj.(*corev1.Node)
+					node, ok := obj.(*corev1.Node)
+					if !ok {
+						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T"))
+						return
+					}
 					n := nodeToStatus(node)
 					w.log.Debug("node added", "name", n.NodeName, "status", n.Status, "ready", n.Ready)
 					kubeStatus.Nodes[n.NodeName] = n
 					sendStatus()
 				},
 				UpdateFunc: func(oldObj, newObj interface{}) {
-					node := newObj.(*corev1.Node)
+					node, ok := newObj.(*corev1.Node)
+					if !ok {
+						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T"))
+						return
+					}
 					n := nodeToStatus(node)
 					if o, ok := kubeStatus.Nodes[n.NodeName]; !ok || o.Status != n.Status || o.Ready != n.Ready {
 						w.log.Debug("node updated", "name", n.NodeName, "status", n.Status, "ready", n.Ready)
@@ -184,7 +205,11 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 					}
 				},
 				DeleteFunc: func(obj interface{}) {
-					node := obj.(*corev1.Node)
+					node, ok := obj.(*corev1.Node)
+					if !ok {
+						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T"))
+						return
+					}
 					n := nodeToStatus(node)
 					w.log.Debug("node deleted", "name", n.NodeName, "status", n.Status, "ready", n.Ready)
 					delete(kubeStatus.Nodes, n.NodeName)
