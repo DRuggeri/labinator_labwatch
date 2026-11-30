@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -326,6 +327,10 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	log.Debug("entering initialization loop")
 	nextDebugStatus := time.Now().Add(5 * time.Second)
 	currentStatus := port.PortStatus{}
+
+	// grab the list of items we are waiting on
+	waitingHypervisors := maps.Clone(hypervisorEndpointMap)
+	waitingNodes := maps.Clone(nodeEndpointMap)
 INITLOOP:
 	for {
 		select {
@@ -334,29 +339,53 @@ INITLOOP:
 		case s := <-i.portStatuses:
 			log.Debug("port status change detected", "status", s)
 			endpointsUp := []string{}
+			endpointsDown := []string{}
 			statusCopy := port.PortStatus{}
 
 			// Get list of ports that came up
 			for endpoint, up := range s {
 				statusCopy[endpoint] = up
+
 				if !currentStatus[endpoint] && up {
 					endpointsUp = append(endpointsUp, endpoint)
-					log.Info("endpoint has come up", "endpoint", endpoint)
+					log.Debug("endpoint has come up", "endpoint", endpoint)
+				} else if currentStatus[endpoint] && !up {
+					endpointsDown = append(endpointsDown, endpoint)
+					log.Warn("endpoint has gone down", "endpoint", endpoint)
+				} else if currentStatus[endpoint] == up {
+					log.Debug("endpoint status unchanged", "endpoint", endpoint)
+				} else {
+					log.Warn("Unexpected port status", "endpoint", endpoint, "current", currentStatus[endpoint], "new", up)
 				}
 			}
 
 			// Take the next action on the port
+			for _, endpoint := range endpointsDown {
+				_, isHypervisor := hypervisorEndpointMap[endpoint]
+
+				if ip, ok := waitingHypervisors[endpoint]; isHypervisor && !ok {
+					log.Warn("hypervisor is down after reporting up", "ip", ip)
+					waitingHypervisors[endpoint] = hypervisorEndpointMap[endpoint]
+					initStatus.InitializedHypervisors--
+				} else if node, ok := waitingNodes[endpoint]; !ok {
+					log.Warn("node is down after reporting up", "name", node.Name)
+					waitingNodes[endpoint] = nodeEndpointMap[endpoint]
+					initStatus.InitializedNodes--
+				} else {
+					log.Error("discarding port down information because it is not a known hypervisor or node", "endpoint", endpoint)
+				}
+			}
 			for _, endpoint := range endpointsUp {
-				if ip, ok := hypervisorEndpointMap[endpoint]; ok {
+				if ip, ok := waitingHypervisors[endpoint]; ok {
 					log.Info(fmt.Sprintf("hypervisor is up - starting %d VMs", len(hypervisors[ip])), "ip", ip)
 					hypervisorAddr := hypervisorEndpointMap[endpoint]
-					delete(hypervisorEndpointMap, endpoint)
+					delete(waitingHypervisors, endpoint)
 					initStatus.InitializedHypervisors++
 					go StartVMsOnHypervisor(controlContext, hypervisorAddr, hypervisors[ip], log)
 
-				} else if node, ok := nodeEndpointMap[endpoint]; ok {
+				} else if node, ok := waitingNodes[endpoint]; ok {
 					log.Info("node is up", "name", node.Name)
-					delete(nodeEndpointMap, endpoint)
+					delete(waitingNodes, endpoint)
 					initStatus.InitializedNodes++
 					//ConfigureNode(node.IP, node.configFile, scenario, log)
 				} else {
@@ -368,9 +397,9 @@ INITLOOP:
 			currentStatus = statusCopy
 
 			// All done initializing stuff?
-			if len(hypervisorEndpointMap) == 0 {
+			if len(waitingHypervisors) == 0 {
 				step = "booting-nodes"
-				if len(nodeEndpointMap) == 0 {
+				if len(waitingNodes) == 0 {
 					break INITLOOP
 				}
 			} else {
@@ -388,20 +417,20 @@ INITLOOP:
 		}
 
 		todoHypervisors := []string{}
-		for n := range hypervisorEndpointMap {
+		for n := range waitingHypervisors {
 			todoHypervisors = append(todoHypervisors, n)
 		}
 		slices.Sort(todoHypervisors)
 
 		todoNodes := []string{}
-		for n := range nodeEndpointMap {
+		for n := range waitingNodes {
 			todoNodes = append(todoNodes, n)
 		}
 		slices.Sort(todoNodes)
 
 		log.Debug("initializations to complete",
-			"numHypervisors", len(hypervisorEndpointMap),
-			"numNodes", len(nodeEndpointMap),
+			"numHypervisors", len(waitingHypervisors),
+			"numNodes", len(waitingNodes),
 			"hypervisors", strings.Join(todoHypervisors, ","),
 			"nodes", strings.Join(todoNodes, ","),
 		)
@@ -439,6 +468,7 @@ INITLOOP:
 
 	// Start watching pods as soon as we can run kubectl
 	podWatchCtx, podWatchCancel := context.WithCancel(controlContext)
+	defer podWatchCancel()
 	go i.watchPods(podWatchCtx, initStatus, log)
 
 	// Install additional stuff
@@ -448,15 +478,22 @@ INITLOOP:
 		log.Error("finalizing install failed", "output", string(result))
 		initStatus.Failed = true
 		i.sendStatusUpdate(*initStatus)
-		podWatchCancel()
 		return
 	}
 
 	i.updateStep(initStatus, "starting", log)
 	log.Info("awaiting pod starts")
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for initStatus.NumPods != 0 && initStatus.NumPods != initStatus.InitializedPods {
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-controlContext.Done():
+			log.Error("context canceled while awaiting pod starts", "err", controlContext.Err())
+			return
+		case <-ticker.C:
+		}
 	}
+
 	podWatchCancel()
 
 	i.updateStep(initStatus, "done", log)
@@ -497,7 +534,8 @@ func StartVMsOnHypervisor(ctx context.Context, ip string, nodes []NodeConfig, lo
 				fmt.Sprintf("  --network network=default,model=virtio,mac=%s", node.MAC) +
 				fmt.Sprintf("  --console file,path=/var/log/vm-console-%s.log", node.Name) +
 				"              --memory 2048 --vcpus 2 --os-variant ubuntu22.10 --virt-type kvm" +
-				"              --boot network,useserial=on --noautoconsole --import"
+				"              --boot network,useserial=on --noautoconsole --import --events on_crash=restart" +
+				fmt.Sprintf(";virsh autostart %s", node.Name)
 
 				/*
 					Error message in /var/log/vm-console-w4-virtual.log:
