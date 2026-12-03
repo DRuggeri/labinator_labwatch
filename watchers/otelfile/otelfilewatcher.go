@@ -229,6 +229,8 @@ func (w *OtelFileWatcher) Watch(controlContext context.Context, eventChan chan<-
 
 	// Event forwarding loop
 	lastStatusUpdate := time.Now()
+	droppedEvents := 0
+	dropWarnTime := time.Now()
 	for {
 		select {
 		case <-controlContext.Done():
@@ -257,8 +259,14 @@ func (w *OtelFileWatcher) Watch(controlContext context.Context, eventChan chan<-
 						w.log.Debug("forwarded event to main channel")
 					}
 				default:
-					w.log.Warn("event channel full, dropping event")
+					droppedEvents++
+					dropWarnTime = time.Now().Add(time.Second)
 				}
+			}
+
+			if droppedEvents > 0 && time.Now().After(dropWarnTime) {
+				w.log.Warn("event channel was full, dropped events", "count", droppedEvents)
+				droppedEvents = 0
 			}
 		case stats := <-w.internalStatChan:
 			if time.Since(lastStatusUpdate) < statUpdateThrottle {
