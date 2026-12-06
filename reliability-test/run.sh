@@ -20,4 +20,4 @@ export LABWATCH_URL="${LABWATCH_URL:-http://boss.local:8080}"
 echo "Using LABWATCH_URL: $LABWATCH_URL"
 echo ""
 
-./reliability-test
+./reliability-test | tee output.log

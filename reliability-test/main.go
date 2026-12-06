@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -11,6 +10,8 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,12 +29,14 @@ type ReliabilityTest struct {
 	lastStepChangeTime time.Time
 	testStartTime      time.Time
 	stepTimer          *time.Timer
-	stepTimerCancel    context.CancelFunc
+	mu                 sync.Mutex // guards stepTimer, timerGen, timedOutStep and wsConn
+	timerGen           int
+	timedOutStep       string
 	log                *slog.Logger
 	wsConn             *websocket.Conn
 	httpClient         *http.Client
 	wsURL              string
-	shutdownRequested  bool
+	shutdownRequested  atomic.Bool
 	abortSteps         map[string]bool // steps that should cause abort on failure/timeout
 }
 
@@ -103,16 +106,18 @@ func (rt *ReliabilityTest) connectWebSocket() error {
 		return fmt.Errorf("failed to connect to WebSocket: %w", err)
 	}
 
+	rt.mu.Lock()
 	rt.wsConn = conn
+	rt.mu.Unlock()
 	rt.log.Debug("WebSocket connected successfully")
 	return nil
 }
 
 func (rt *ReliabilityTest) setStepTimer(step string) {
-	// Cancel existing timer if any
-	if rt.stepTimerCancel != nil {
-		rt.stepTimerCancel()
-	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	rt.stopTimerLocked()
 
 	timeout, exists := rt.config.Timeouts[step]
 	if !exists {
@@ -122,57 +127,74 @@ func (rt *ReliabilityTest) setStepTimer(step string) {
 
 	rt.log.Debug("setting timeout for step", "step", step, "timeout", timeout)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	rt.stepTimerCancel = cancel
-
+	gen := rt.timerGen
 	rt.stepTimer = time.AfterFunc(time.Duration(timeout)*time.Second, func() {
-		select {
-		case <-ctx.Done():
-			// Timer was cancelled
+		rt.mu.Lock()
+		if gen != rt.timerGen {
+			// Timer was superseded or cancelled
+			rt.mu.Unlock()
 			return
-		default:
-			rt.log.Warn("step timed out", "step", step, "timeout", timeout)
-			rt.testResults[step]++
-			rt.failureCount++
+		}
+		rt.timedOutStep = step
+		conn := rt.wsConn
+		rt.mu.Unlock()
 
-			// Check if this step should trigger abort
-			if rt.abortSteps[step] {
-				rt.log.Warn("aborting test due to timeout on critical step", "step", step)
-				rt.shutdownRequested = true
-			}
-
-			rt.markTestComplete()
+		// Closing the connection unblocks the reader in runTest, which does the timeout accounting.
+		// Only the reading goroutine mutates test state so there is no race on it.
+		if conn != nil {
+			conn.Close()
 		}
 	})
 }
 
-func (rt *ReliabilityTest) clearStepTimer() {
-	if rt.stepTimerCancel != nil {
-		rt.stepTimerCancel()
-		rt.stepTimerCancel = nil
-	}
+// stopTimerLocked invalidates any pending timer. rt.mu must be held.
+func (rt *ReliabilityTest) stopTimerLocked() {
+	rt.timerGen++
 	if rt.stepTimer != nil {
 		rt.stepTimer.Stop()
 		rt.stepTimer = nil
 	}
 }
 
-func (rt *ReliabilityTest) markTestComplete() {
-	rt.clearStepTimer()
-	rt.totalTests++
-	rt.currentStep = ""
-	rt.lastStepChangeTime = time.Now()
+func (rt *ReliabilityTest) clearStepTimer() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.stopTimerLocked()
+}
 
+// closeConn closes the current WebSocket (if any) and cancels the step timer.
+func (rt *ReliabilityTest) closeConn() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.stopTimerLocked()
 	if rt.wsConn != nil {
 		rt.wsConn.Close()
 		rt.wsConn = nil
 	}
 }
 
+// takeTimeout returns the step that timed out (if any) and resets the flag.
+func (rt *ReliabilityTest) takeTimeout() (string, bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	step := rt.timedOutStep
+	rt.timedOutStep = ""
+	return step, step != ""
+}
+
+func (rt *ReliabilityTest) markTestComplete() {
+	rt.totalTests++
+	rt.currentStep = ""
+	rt.lastStepChangeTime = time.Now()
+	rt.closeConn()
+}
+
 func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 	rt.testStartTime = time.Now()
 	rt.log.Info("starting new test iteration")
 	rt.lastStepChangeTime = rt.testStartTime // Reset step change time for this test
+	rt.currentStep = ""
+	rt.takeTimeout()
 
 	// Start the lab
 	if err := rt.startLab(); err != nil {
@@ -186,16 +208,42 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 	if err := rt.connectWebSocket(); err != nil {
 		return time.Since(rt.testStartTime), fmt.Errorf("failed to connect WebSocket: %w", err)
 	}
+	// Ensure the connection and timer never outlive this iteration (including error paths)
+	defer rt.closeConn()
+
+	rt.mu.Lock()
+	conn := rt.wsConn
+	rt.mu.Unlock()
+	if conn == nil {
+		return time.Since(rt.testStartTime), nil // shutdown raced with connect
+	}
 
 	// Read status updates
 	for {
-		if rt.shutdownRequested {
+		if rt.shutdownRequested.Load() {
 			return time.Since(rt.testStartTime), nil
 		}
 
 		var status common.LabStatus
-		err := rt.wsConn.ReadJSON(&status)
+		err := conn.ReadJSON(&status)
 		if err != nil {
+			if step, timedOut := rt.takeTimeout(); timedOut {
+				rt.log.Warn("step timed out", "step", step, "timeout", rt.config.Timeouts[step])
+				rt.testResults[step]++
+				rt.failureCount++
+
+				// Check if this step should trigger abort
+				if rt.abortSteps[step] {
+					rt.log.Warn("aborting test due to timeout on critical step", "step", step)
+					rt.shutdownRequested.Store(true)
+				}
+
+				rt.markTestComplete()
+				break
+			}
+			if rt.shutdownRequested.Load() {
+				return time.Since(rt.testStartTime), nil
+			}
 			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 				rt.log.Debug("WebSocket closed normally")
 				break
@@ -242,7 +290,7 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 			// Check if this step should trigger abort
 			if rt.abortSteps[rt.currentStep] {
 				rt.log.Warn("aborting test due to failure on critical step", "step", rt.currentStep)
-				rt.shutdownRequested = true
+				rt.shutdownRequested.Store(true)
 			}
 
 			rt.markTestComplete()
@@ -305,16 +353,13 @@ func (rt *ReliabilityTest) Run() {
 	go func() {
 		<-sigChan
 		rt.log.Info("shutdown signal received")
-		rt.shutdownRequested = true
-		rt.clearStepTimer()
-		if rt.wsConn != nil {
-			rt.wsConn.Close()
-		}
+		rt.shutdownRequested.Store(true)
+		rt.closeConn()
 	}()
 
 	rt.log.Info("starting reliability test loop")
 
-	for !rt.shutdownRequested {
+	for !rt.shutdownRequested.Load() {
 		duration, err := rt.runTest()
 		if err != nil {
 			rt.log.Error("test iteration failed", "duration", fmt.Sprintf("%.1fs", duration.Seconds()), "error", err)
@@ -328,7 +373,7 @@ func (rt *ReliabilityTest) Run() {
 		// Print running counts after each test
 		rt.printRunningCounts()
 
-		if !rt.shutdownRequested {
+		if !rt.shutdownRequested.Load() {
 			// Wait between tests
 			rt.log.Info("waiting before next test", "totalTests", rt.totalTests)
 			time.Sleep(time.Duration(rt.config.TestInterval) * time.Second)
