@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"sync"
 
 	"github.com/DRuggeri/labwatch/powerman"
@@ -19,6 +20,7 @@ import (
 type Statusinator struct {
 	opts    serial.OpenOptions
 	port    io.ReadWriteCloser
+	filters []*regexp.Regexp
 	log     *slog.Logger
 	running bool
 	mux     *sync.Mutex
@@ -33,7 +35,7 @@ type BriefStatus struct {
 	OpenWrt     openwrt.OpenWrtStatus              `json:"openwrt"`
 }
 
-func NewStatusinator(port string, l *slog.Logger) (*Statusinator, error) {
+func NewStatusinator(port string, filters []string, l *slog.Logger) (*Statusinator, error) {
 	opts := serial.OpenOptions{
 		PortName:              port,
 		BaudRate:              115200,
@@ -49,11 +51,21 @@ func NewStatusinator(port string, l *slog.Logger) (*Statusinator, error) {
 		return nil, err
 	}
 
+	compiledFilters := []*regexp.Regexp{}
+	for _, f := range filters {
+		if r, err := regexp.Compile(f); err != nil {
+			return nil, fmt.Errorf("failed to compile filter %q: %w", f, err)
+		} else {
+			compiledFilters = append(compiledFilters, r)
+		}
+	}
+
 	m := &Statusinator{
-		opts: opts,
-		port: p,
-		log:  l.With("operation", "statusinator"),
-		mux:  &sync.Mutex{},
+		opts:    opts,
+		port:    p,
+		filters: compiledFilters,
+		log:     l.With("operation", "statusinator"),
+		mux:     &sync.Mutex{},
 	}
 
 	m.send("boss", []byte("ready"))
@@ -177,6 +189,13 @@ func (m *Statusinator) Watch(controlContext context.Context, status <-chan commo
 		case e, ok := <-events:
 			if ok {
 				m.log.Debug("received log event")
+				// Apply filters
+				for _, f := range m.filters {
+					if f.MatchString(e.Message) {
+						continue
+					}
+				}
+
 				if e.Attributes == nil {
 					e.Attributes = make(map[string]string)
 				}

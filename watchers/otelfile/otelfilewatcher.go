@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -34,11 +35,21 @@ type OtelFileWatcher struct {
 	reader           *bufio.Reader
 	lastFileInfo     os.FileInfo
 	lineBuffer       []byte
+	filters          []*regexp.Regexp
 }
 
-func NewOtelFileWatcher(ctx context.Context, path string, trace bool, log *slog.Logger) (*OtelFileWatcher, error) {
+func NewOtelFileWatcher(ctx context.Context, path string, trace bool, filters []string, log *slog.Logger) (*OtelFileWatcher, error) {
 	if log == nil {
 		log = slog.Default()
+	}
+
+	compiledFilters := []*regexp.Regexp{}
+	for _, f := range filters {
+		if r, err := regexp.Compile(f); err != nil {
+			return nil, fmt.Errorf("failed to compile filter %q: %w", f, err)
+		} else {
+			compiledFilters = append(compiledFilters, r)
+		}
 	}
 
 	return &OtelFileWatcher{
@@ -48,6 +59,7 @@ func NewOtelFileWatcher(ctx context.Context, path string, trace bool, log *slog.
 		internalStatChan: make(chan common.LogStats),
 		log:              log.With("operation", "OtelFileWatcher"),
 		stats:            common.NewLogStats(),
+		filters:          compiledFilters,
 	}, nil
 }
 
@@ -111,6 +123,15 @@ func (w *OtelFileWatcher) readLine() (string, error) {
 		// Remove the newline character and return the line
 		line = strings.TrimSuffix(line, "\n")
 		line = strings.TrimSuffix(line, "\r") // Handle Windows line endings too
+
+		// Apply filters
+		if len(w.filters) > 0 {
+			for _, f := range w.filters {
+				if f.MatchString(line) {
+					return "", nil
+				}
+			}
+		}
 
 		if line != "" {
 			return line, nil

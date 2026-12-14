@@ -59,11 +59,13 @@ type LabwatchConfig struct {
 	LokiQuery           string                         `yaml:"loki-query"`
 	LogPath             string                         `yaml:"log-path"`
 	LogTrace            bool                           `yaml:"log-trace"`
+	LogFilters          []string                       `yaml:"log-filters"`
 	TalosConfigFile     string                         `yaml:"talos-config"`
 	TalosScenarioConfig string                         `yaml:"talos-scenario-config"`
 	TalosScenariosDir   string                         `yaml:"talos-scenarios-directory"`
 	PowerManagerPort    string                         `yaml:"powermanager-port"`
 	StatusinatorPort    string                         `yaml:"statusinator-port"`
+	StatusLogFilters    []string                       `yaml:"status-log-filters"`
 	SwitchBaseURL       string                         `yaml:"switch-base-url"`
 	SwitchUsername      string                         `yaml:"switch-username"`
 	SwitchPassword      string                         `yaml:"switch-password"`
@@ -184,7 +186,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	statinator, err := statusinator.NewStatusinator(cfg.StatusinatorPort, log)
+	statinator, err := statusinator.NewStatusinator(cfg.StatusinatorPort, cfg.StatusLogFilters, log)
 	if err != nil {
 		log.Error("failed to create the power manager", "error", err.Error())
 		os.Exit(1)
@@ -602,7 +604,7 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 	*/
 
 	// lWatcher, err := loki.NewLokiWatcher(ctx, cfg.LokiAddress, cfg.LokiQuery, cfg.LokiTrace, log)
-	lWatcher, err := otelfile.NewOtelFileWatcher(ctx, cfg.LogPath, cfg.LogTrace, log)
+	lWatcher, err := otelfile.NewOtelFileWatcher(ctx, cfg.LogPath, cfg.LogTrace, cfg.LogFilters, log)
 	if err != nil {
 		cancel()
 		return nil, err

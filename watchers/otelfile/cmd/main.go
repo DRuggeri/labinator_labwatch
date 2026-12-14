@@ -40,7 +40,7 @@ func main() {
 	log.Info("starting OTEL file watcher", "path", path, "trace", trace)
 
 	// Create watcher
-	watcher, err := otelfile.NewOtelFileWatcher(context.Background(), path, trace, log)
+	watcher, err := otelfile.NewOtelFileWatcher(context.Background(), path, trace, nil, log)
 	if err != nil {
 		log.Error("failed to create watcher", "error", err)
 		os.Exit(1)

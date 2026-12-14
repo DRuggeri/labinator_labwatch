@@ -16,7 +16,7 @@ func TestOtelFileWatcher_normalizeEvents(t *testing.T) {
 		Level: slog.LevelDebug,
 	}))
 
-	watcher, err := NewOtelFileWatcher(context.Background(), "/tmp/test.log", true, logger)
+	watcher, err := NewOtelFileWatcher(context.Background(), "/tmp/test.log", true, nil, logger)
 	if err != nil {
 		t.Fatalf("Failed to create watcher: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestOtelFileWatcher_updateStats(t *testing.T) {
 		Level: slog.LevelDebug,
 	}))
 
-	watcher, err := NewOtelFileWatcher(context.Background(), "/tmp/test.log", false, logger)
+	watcher, err := NewOtelFileWatcher(context.Background(), "/tmp/test.log", false, nil, logger)
 	if err != nil {
 		t.Fatalf("Failed to create watcher: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestOtelFileWatcher_fileRotationDetection(t *testing.T) {
 	tmpFile.WriteString(`{"body":"initial message","severity_text":"INFO"}` + "\n")
 	tmpFile.Close()
 
-	watcher, err := NewOtelFileWatcher(context.Background(), tmpFile.Name(), false, logger)
+	watcher, err := NewOtelFileWatcher(context.Background(), tmpFile.Name(), false, nil, logger)
 	if err != nil {
 		t.Fatalf("Failed to create watcher: %v", err)
 	}
@@ -234,4 +234,50 @@ func TestOtelFileWatcher_fileRotationDetection(t *testing.T) {
 	t.Logf("Original size: %d, new size should be smaller", originalSize)
 
 	watcher.currentFile.Close()
+}
+
+func TestOtelFileWatcher_readLineFilters(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "test_otel_filter_*.log")
+	if err != nil {
+		t.Fatalf("Failed to create temp file: %v", err)
+	}
+	if _, err := tmpFile.WriteString("ignore this line\nkeep this line\n"); err != nil {
+		tmpFile.Close()
+		t.Fatalf("Failed to write test data: %v", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		t.Fatalf("Failed to close test file: %v", err)
+	}
+
+	watcher, err := NewOtelFileWatcher(context.Background(), tmpFile.Name(), false, []string{`ignore`}, nil)
+	if err != nil {
+		t.Fatalf("Failed to create watcher: %v", err)
+	}
+	if err := watcher.openFile(false); err != nil {
+		t.Fatalf("Failed to open test file: %v", err)
+	}
+	defer watcher.currentFile.Close()
+
+	line, err := watcher.readLine()
+	if err != nil {
+		t.Fatalf("Failed reading filtered line: %v", err)
+	}
+	if line != "" {
+		t.Errorf("Expected filtered line to be empty, got %q", line)
+	}
+
+	line, err = watcher.readLine()
+	if err != nil {
+		t.Fatalf("Failed reading unfiltered line: %v", err)
+	}
+	if line != "keep this line" {
+		t.Errorf("Expected unfiltered line %q, got %q", "keep this line", line)
+	}
+}
+
+func TestNewOtelFileWatcher_invalidFilter(t *testing.T) {
+	_, err := NewOtelFileWatcher(context.Background(), "/tmp/test.log", false, []string{"["}, nil)
+	if err == nil {
+		t.Fatal("Expected invalid filter to return an error")
+	}
 }
