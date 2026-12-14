@@ -40,6 +40,14 @@ type ReliabilityTest struct {
 	abortSteps         map[string]bool // steps that should cause abort on failure/timeout
 }
 
+type iterationOutcome int
+
+const (
+	iterationInterrupted iterationOutcome = iota
+	iterationFailed
+	iterationSucceeded
+)
+
 func NewReliabilityTest(config *Config, log *slog.Logger) *ReliabilityTest {
 	// Parse the base URL to construct WebSocket URL
 	u, err := url.Parse(config.BaseURL)
@@ -189,7 +197,7 @@ func (rt *ReliabilityTest) markTestComplete() {
 	rt.closeConn()
 }
 
-func (rt *ReliabilityTest) runTest() (time.Duration, error) {
+func (rt *ReliabilityTest) runTest() (time.Duration, iterationOutcome, error) {
 	rt.testStartTime = time.Now()
 	rt.log.Info("starting new test iteration")
 	rt.lastStepChangeTime = rt.testStartTime // Reset step change time for this test
@@ -198,7 +206,7 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 
 	// Start the lab
 	if err := rt.startLab(); err != nil {
-		return time.Since(rt.testStartTime), fmt.Errorf("failed to start lab: %w", err)
+		return time.Since(rt.testStartTime), iterationInterrupted, fmt.Errorf("failed to start lab: %w", err)
 	}
 
 	// Sleep 10 seconds to allow labwatch to kill all the nodes and start the new lab
@@ -206,7 +214,7 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 
 	// Connect to WebSocket
 	if err := rt.connectWebSocket(); err != nil {
-		return time.Since(rt.testStartTime), fmt.Errorf("failed to connect WebSocket: %w", err)
+		return time.Since(rt.testStartTime), iterationInterrupted, fmt.Errorf("failed to connect WebSocket: %w", err)
 	}
 	// Ensure the connection and timer never outlive this iteration (including error paths)
 	defer rt.closeConn()
@@ -215,13 +223,13 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 	conn := rt.wsConn
 	rt.mu.Unlock()
 	if conn == nil {
-		return time.Since(rt.testStartTime), nil // shutdown raced with connect
+		return time.Since(rt.testStartTime), iterationInterrupted, nil // shutdown raced with connect
 	}
 
 	// Read status updates
 	for {
 		if rt.shutdownRequested.Load() {
-			return time.Since(rt.testStartTime), nil
+			return time.Since(rt.testStartTime), iterationInterrupted, nil
 		}
 
 		var status common.LabStatus
@@ -239,16 +247,15 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 				}
 
 				rt.markTestComplete()
-				break
+				return time.Since(rt.testStartTime), iterationFailed, nil
 			}
 			if rt.shutdownRequested.Load() {
-				return time.Since(rt.testStartTime), nil
+				return time.Since(rt.testStartTime), iterationInterrupted, nil
 			}
 			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-				rt.log.Debug("WebSocket closed normally")
-				break
+				return time.Since(rt.testStartTime), iterationInterrupted, fmt.Errorf("WebSocket closed before test completed: %w", err)
 			}
-			return time.Since(rt.testStartTime), fmt.Errorf("failed to read WebSocket message: %w", err)
+			return time.Since(rt.testStartTime), iterationInterrupted, fmt.Errorf("failed to read WebSocket message: %w", err)
 		}
 
 		rt.log.Debug("received status update",
@@ -294,7 +301,7 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 			}
 
 			rt.markTestComplete()
-			break
+			return time.Since(rt.testStartTime), iterationFailed, nil
 		}
 
 		// Check for completion
@@ -303,11 +310,9 @@ func (rt *ReliabilityTest) runTest() (time.Duration, error) {
 			rt.testResults["done"]++
 			rt.successCount++
 			rt.markTestComplete()
-			break
+			return time.Since(rt.testStartTime), iterationSucceeded, nil
 		}
 	}
-
-	return time.Since(rt.testStartTime), nil
 }
 
 func (rt *ReliabilityTest) printRunningCounts() {
@@ -360,13 +365,17 @@ func (rt *ReliabilityTest) Run() {
 	rt.log.Info("starting reliability test loop")
 
 	for !rt.shutdownRequested.Load() {
-		duration, err := rt.runTest()
+		duration, outcome, err := rt.runTest()
 		if err != nil {
 			rt.log.Error("test iteration failed", "duration", fmt.Sprintf("%.1fs", duration.Seconds()), "error", err)
 			// Wait a bit before retrying
 			time.Sleep(10 * time.Second)
 			continue
-		} else {
+		}
+		switch outcome {
+		case iterationFailed:
+			rt.log.Warn("test iteration failed", "duration", fmt.Sprintf("%.1fs", duration.Seconds()))
+		case iterationSucceeded:
 			rt.log.Info("test iteration succeeded", "duration", fmt.Sprintf("%.1fs", duration.Seconds()))
 		}
 
