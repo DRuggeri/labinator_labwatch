@@ -618,21 +618,44 @@ func ConfigureNode(ctx context.Context, ip string, configFile string, talosConte
 	log.Debug("run result", "startcommand", command, "error", err, "output", string(result))
 }
 
-func BootstrapEtcd(ctx context.Context, talosConfig string, ip string, talosContext string, k8sContext string, log *slog.Logger) error {
-	command := exec.CommandContext(ctx, "talosctl",
-		"--talosconfig", talosConfig,
-		"--context", talosContext,
-		"--nodes", ip,
-		"--endpoints", ip,
-		"bootstrap",
-	)
+func bootstrapEtcd(ctx context.Context, talosConfig string, ip string, talosContext string, log *slog.Logger) error {
+	for {
+		command := exec.CommandContext(ctx, "talosctl",
+			"--talosconfig", talosConfig,
+			"--context", talosContext,
+			"--nodes", ip,
+			"--endpoints", ip,
+			"bootstrap",
+		)
 
-	result, err := command.CombinedOutput()
-	log.Debug("run result", "command", command, "error", err, "output", string(result))
-	if err != nil {
-		log.Error("bootstrap failed", "output", string(result),
-			"command", fmt.Sprintf("talosctl --talosconfig %s --context %s --nodes %s --endpoints %s bootstrap",
-				talosConfig, talosContext, ip, ip))
+		result, err := command.CombinedOutput()
+		log.Debug("run result", "command", command, "error", err, "output", string(result))
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !strings.Contains(string(result), "bootstrap is not available yet") {
+			log.Error("bootstrap failed", "output", string(result),
+				"command", fmt.Sprintf("talosctl --talosconfig %s --context %s --nodes %s --endpoints %s bootstrap",
+					talosConfig, talosContext, ip, ip))
+			return err
+		}
+
+		log.Warn("bootstrap not available yet; retrying", "node", ip)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func BootstrapEtcd(ctx context.Context, talosConfig string, ip string, talosContext string, k8sContext string, log *slog.Logger) error {
+	if err := bootstrapEtcd(ctx, talosConfig, ip, talosContext, log); err != nil {
 		return err
 	}
 
@@ -658,7 +681,7 @@ func BootstrapEtcd(ctx context.Context, talosConfig string, ip string, talosCont
 	}
 
 	//Fetch the K8S config
-	command = exec.CommandContext(ctx, "talosctl",
+	command := exec.CommandContext(ctx, "talosctl",
 		"--talosconfig", talosConfig,
 		"--context", talosContext,
 		"--nodes", ip,
@@ -667,7 +690,7 @@ func BootstrapEtcd(ctx context.Context, talosConfig string, ip string, talosCont
 		"--force",
 		"--force-context-name", k8sContext,
 	)
-	result, err = command.CombinedOutput()
+	result, err := command.CombinedOutput()
 	log.Debug("run result", "command", command, "error", err, "output", string(result))
 	if err != nil {
 		log.Error("fetching k8s config failed", "output", string(result))
