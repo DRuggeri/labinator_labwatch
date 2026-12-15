@@ -2,15 +2,22 @@ package talos
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
+	"sync"
 	"time"
 
-	"github.com/siderolabs/gen/xslices"
+	"github.com/cosi-project/runtime/pkg/safe"
+	"github.com/cosi-project/runtime/pkg/state"
 	"github.com/siderolabs/talos/pkg/machinery/api/machine"
 	tclient "github.com/siderolabs/talos/pkg/machinery/client"
 	tcconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
+	"github.com/siderolabs/talos/pkg/machinery/constants"
+	"github.com/siderolabs/talos/pkg/machinery/resources/block"
+	"github.com/siderolabs/talos/pkg/machinery/resources/runtime"
+	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
@@ -49,8 +56,36 @@ type NodeStatus struct {
 	Error           error
 	Addresses       []string
 	Stage           string
+	Installed       bool
 	Ready           bool
 	UnmetConditions []string
+}
+
+func (s NodeStatus) clone() NodeStatus {
+	s.Phase = maps.Clone(s.Phase)
+	s.Tasks = maps.Clone(s.Tasks)
+	s.Services = maps.Clone(s.Services)
+	s.Sequences = maps.Clone(s.Sequences)
+	s.Addresses = slices.Clone(s.Addresses)
+	s.UnmetConditions = slices.Clone(s.UnmetConditions)
+	return s
+}
+
+func (s NodeStatus) equal(other NodeStatus) bool {
+	if (s.Error == nil) != (other.Error == nil) || (s.Error != nil && s.Error.Error() != other.Error.Error()) {
+		return false
+	}
+	return s.WatcherState == other.WatcherState &&
+		s.Node == other.Node &&
+		maps.Equal(s.Phase, other.Phase) &&
+		maps.Equal(s.Tasks, other.Tasks) &&
+		maps.Equal(s.Services, other.Services) &&
+		maps.Equal(s.Sequences, other.Sequences) &&
+		slices.Equal(s.Addresses, other.Addresses) &&
+		s.Stage == other.Stage &&
+		s.Installed == other.Installed &&
+		s.Ready == other.Ready &&
+		slices.Equal(s.UnmetConditions, other.UnmetConditions)
 }
 
 type ServiceStatus struct {
@@ -163,152 +198,340 @@ func (w *TalosWatcher) Watch(controlContext context.Context, resultChan chan<- m
 		case nodeStatus := <-w.internalChan:
 			w.Status[nodeStatus.Node] = nodeStatus
 
-			// Make a copy of all data to send to the chan
-			og, _ := json.Marshal(w.Status)
-			cpy := map[string]NodeStatus{}
-			json.Unmarshal(og, &cpy)
-
-			resultChan <- cpy
+			cpy := make(map[string]NodeStatus, len(w.Status))
+			for node, status := range w.Status {
+				cpy[node] = status.clone()
+			}
+			select {
+			case resultChan <- cpy:
+			case <-controlContext.Done():
+				return
+			}
 		}
+	}
+}
+
+func watchMachineStatus(ctx context.Context, node string, source state.CoreStateWatcher, update func(*talosruntime.MachineStatus)) error {
+	events := make(chan state.Event)
+	if err := source.Watch(tclient.WithNode(ctx, node), talosruntime.NewMachineStatus().Metadata(), events); err != nil {
+		return fmt.Errorf("start machine status watch: %w", err)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case event, ok := <-events:
+			if !ok {
+				return fmt.Errorf("machine status watch closed")
+			}
+			switch event.Type {
+			case state.Created, state.Updated:
+				status, ok := event.Resource.(*talosruntime.MachineStatus)
+				if !ok || status == nil {
+					return fmt.Errorf("unexpected machine status resource: %T", event.Resource)
+				}
+				update(status)
+			case state.Destroyed:
+				update(nil)
+			case state.Errored:
+				if event.Error == nil {
+					return fmt.Errorf("machine status watch reported an error without details")
+				}
+				return fmt.Errorf("machine status watch: %w", event.Error)
+			}
+		}
+	}
+}
+
+func watchStateVolume(ctx context.Context, node string, source state.CoreStateWatcher, update func(*block.VolumeStatus)) error {
+	events := make(chan state.Event)
+	volume := block.NewVolumeStatus(block.NamespaceName, constants.StatePartitionLabel)
+	if err := source.Watch(tclient.WithNode(ctx, node), volume.Metadata(), events); err != nil {
+		return fmt.Errorf("start STATE volume watch: %w", err)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case event, ok := <-events:
+			if !ok {
+				return fmt.Errorf("STATE volume watch closed")
+			}
+			switch event.Type {
+			case state.Created, state.Updated:
+				status, ok := event.Resource.(*block.VolumeStatus)
+				if !ok || status == nil {
+					return fmt.Errorf("unexpected STATE volume resource: %T", event.Resource)
+				}
+				update(status)
+			case state.Destroyed:
+				update(nil)
+			case state.Errored:
+				if event.Error == nil {
+					return fmt.Errorf("STATE volume watch reported an error without details")
+				}
+				return fmt.Errorf("STATE volume watch: %w", event.Error)
+			}
+		}
+	}
+}
+
+func clearMachineStatus(status *NodeStatus) {
+	status.Stage = "unknown"
+	status.Ready = false
+	status.UnmetConditions = nil
+}
+
+func applyMachineStatus(status *NodeStatus, machineStatus *talosruntime.MachineStatus) {
+	if machineStatus == nil {
+		clearMachineStatus(status)
+		return
+	}
+	spec := machineStatus.TypedSpec()
+	status.Stage = machine.MachineStatusEvent_MachineStage(spec.Stage).String()
+	status.Ready = spec.Status.Ready
+	status.UnmetConditions = make([]string, 0, len(spec.Status.UnmetConditions))
+	for _, condition := range spec.Status.UnmetConditions {
+		status.UnmetConditions = append(status.UnmetConditions, condition.Name)
 	}
 }
 
 func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- NodeStatus) {
 	log := w.log.With("operation", "TalosWatcher.Watch")
-	log.Debug("watching")
-	resultChan <- w.CurrentStatus
-
-	// Modelled from https://github.com/siderolabs/talos/blob/main/cmd/talosctl/cmd/talos/events.go
-	fxn := func(c <-chan tclient.Event) {
-		event := <-c
-
-		switch msg := event.Payload.(type) {
-		case *machine.SequenceEvent:
-			if msg.Error != nil {
-				w.CurrentStatus.Sequences[msg.Sequence] = msg.GetError().GetMessage()
-			} else {
-				w.CurrentStatus.Sequences[msg.Sequence] = msg.GetAction().String()
-			}
-		case *machine.PhaseEvent:
-			w.CurrentStatus.Phase[msg.GetPhase()] = msg.GetAction().String()
-		case *machine.TaskEvent:
-			w.CurrentStatus.Tasks[msg.GetTask()] = msg.GetAction().String()
-		case *machine.ServiceStateEvent:
-			health, lastChange := getHealthInfo(msg.GetHealth())
-			w.CurrentStatus.Services[msg.GetService()] = ServiceStatus{
-				State:      msg.GetAction().String(),
-				Message:    msg.GetMessage(),
-				Healthy:    health,
-				LastChange: lastChange,
-			}
-		case *machine.ConfigLoadErrorEvent:
-			w.CurrentStatus.Error = fmt.Errorf("config load: %s", msg.GetError())
-		case *machine.ConfigValidationErrorEvent:
-			w.CurrentStatus.Error = fmt.Errorf("config validation: %s", msg.GetError())
-		case *machine.AddressEvent:
-			w.CurrentStatus.Addresses = msg.GetAddresses()
-		case *machine.MachineStatusEvent:
-			w.CurrentStatus.Stage = msg.GetStage().String()
-			w.CurrentStatus.Ready = msg.GetStatus().Ready
-			unmet := xslices.Map(msg.GetStatus().GetUnmetConditions(),
-				func(c *machine.MachineStatusEvent_MachineStatus_UnmetCondition) string {
-					return c.Name
-				},
-			)
-			w.CurrentStatus.UnmetConditions = unmet
+	node := w.CurrentStatus.Node
+	var mu sync.Mutex
+	var lastPublished NodeStatus
+	published := false
+	publish := func(ctx context.Context, update func(*NodeStatus)) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if ctx.Err() != nil {
+			return false
 		}
-
-		// Send status after every event
-		resultChan <- w.CurrentStatus
+		update(&w.CurrentStatus)
+		if published && w.CurrentStatus.equal(lastPublished) {
+			return true
+		}
+		snapshot := w.CurrentStatus.clone()
+		publishedSnapshot := snapshot.clone()
+		select {
+		case resultChan <- snapshot:
+			lastPublished = publishedSnapshot
+			published = true
+			return true
+		case <-ctx.Done():
+			return false
+		}
 	}
 
-	log.Debug("creating new client", "node", w.CurrentStatus.Node)
-	for {
-		select {
-		case <-controlContext.Done():
-			return
-		default:
-			// Not ready to read from control channel - carry on
-		}
+	log.Debug("watching")
+	if !publish(controlContext, func(*NodeStatus) {}) {
+		return
+	}
 
-		connectTimeout := time.Duration(1) * time.Second
+	for controlContext.Err() == nil {
 		watchContext, killWatch := context.WithCancel(controlContext)
-		connectCtx, closeCtx := context.WithTimeout(watchContext, connectTimeout)
-
-		nodeClient, err := tclient.New(connectCtx, w.configOpts...)
+		nodeClient, err := tclient.New(watchContext, w.configOpts...)
 		if err != nil {
-			fmt.Printf("client error: %s\n", err.Error())
+			log.Error("error creating node client", "error", err)
+			killWatch()
 		} else {
+			var machineStatus *talosruntime.MachineStatus
+			var volumeKnown, volumeReady bool
+			refreshStatus := func(status *NodeStatus) {
+				status.Installed = volumeKnown && volumeReady
+				// Do not report RUNNING with an unverified installation value.
+				if machineStatus != nil && machineStatus.TypedSpec().Stage == talosruntime.MachineStageRunning && !volumeKnown {
+					clearMachineStatus(status)
+					return
+				}
+				applyMachineStatus(status, machineStatus)
+			}
+			connectionDone := make(chan struct{})
 			go func() {
+				defer close(connectionDone)
 				conn := nodeClient.Conn()
-				conn.WaitForStateChange(controlContext, conn.GetState())
+				wasReady := false
 				for {
+					connState := conn.GetState()
+					if wasReady && connState != connectivity.Ready {
+						killWatch()
+						return
+					}
 					newState := CONNECTION_DISCONNECTED
 					bail := false
-					connState := conn.GetState()
 					switch connState {
 					case connectivity.Connecting:
 					case connectivity.Ready:
 						newState = CONNECTION_OK
+						wasReady = true
 					case connectivity.Idle:
-						bail = true
-					case connectivity.TransientFailure:
-						bail = true
-					case connectivity.Shutdown:
+						conn.Connect()
+					case connectivity.TransientFailure, connectivity.Shutdown:
 						bail = true
 					default:
 						bail = true
 					}
 
-					if w.CurrentStatus.WatcherState != newState {
-						w.log.Debug("detected state change", "old", w.CurrentStatus.WatcherState, "new", newState)
-						w.CurrentStatus.WatcherState = newState
-						resultChan <- w.CurrentStatus
-					}
-
 					if bail {
 						killWatch()
-						conn.Close()
 						return
 					}
-					conn.WaitForStateChange(watchContext, connState)
+					if !publish(watchContext, func(status *NodeStatus) {
+						if status.WatcherState != newState {
+							log.Debug("detected state change", "old", status.WatcherState, "new", newState)
+							status.WatcherState = newState
+							if newState == CONNECTION_DISCONNECTED {
+								clearMachineStatus(status)
+								status.Installed = false
+							}
+						}
+					}) {
+						return
+					}
+					if !conn.WaitForStateChange(watchContext, connState) {
+						return
+					}
 				}
 			}()
 
-			// Populate some services right off the bat
-			/*
-				var remotePeer peer.Peer
-				services := []string{"apid", "kubelet", "containerd"}
-				for _, serviceName := range services {
-					svc, err := nodeClient.ServiceInfo(watchContext, serviceName, grpc.Peer(&remotePeer))
-					if err != nil {
-						if svc == nil {
-							fmt.Printf("error listing service: %s", err.Error())
-							continue
-						}
+			statusDone := make(chan struct{})
+			go func() {
+				defer close(statusDone)
+				for watchContext.Err() == nil {
+					statusCtx, cancel := context.WithCancel(watchContext)
+					err := watchMachineStatus(statusCtx, node, nodeClient.COSI, func(current *talosruntime.MachineStatus) {
+						publish(statusCtx, func(status *NodeStatus) {
+							machineStatus = current
+							refreshStatus(status)
+						})
+					})
+					cancel()
+					if watchContext.Err() != nil {
+						return
 					}
-
-					health, lastChange := getHealthInfo(svc[0].Service.Health)
-					w.CurrentStatus.Services[serviceName] = ServiceStatus{
-						State:      svc[0].Service.State,
-						Message:    "",
-						Healthy:    health,
-						LastChange: lastChange,
+					log.Debug("machine status watch failed", "error", err)
+					publish(watchContext, func(status *NodeStatus) {
+						machineStatus = nil
+						refreshStatus(status)
+					})
+					select {
+					case <-watchContext.Done():
+						return
+					case <-time.After(reconnectDuration):
 					}
 				}
-			*/
+			}()
 
-			nodeClient.EventsWatch(watchContext, fxn)
+			volumeDone := make(chan struct{})
+			go func() {
+				defer close(volumeDone)
+				for watchContext.Err() == nil {
+					volumeCtx, cancel := context.WithCancel(watchContext)
+					err := watchStateVolume(volumeCtx, node, nodeClient.COSI, func(volume *block.VolumeStatus) {
+						if volume != nil && volume.TypedSpec().Phase == block.VolumePhaseFailed {
+							log.Debug("STATE volume failed", "error", volume.TypedSpec().ErrorMessage)
+						}
+						publish(volumeCtx, func(status *NodeStatus) {
+							volumeKnown = volume != nil && (volume.TypedSpec().Phase == block.VolumePhaseReady || volume.TypedSpec().Phase == block.VolumePhaseMissing)
+							volumeReady = volumeKnown && volume.TypedSpec().Phase == block.VolumePhaseReady
+							refreshStatus(status)
+						})
+					})
+					cancel()
+					if watchContext.Err() != nil {
+						return
+					}
+					log.Debug("STATE volume watch failed", "error", err)
+					publish(watchContext, func(status *NodeStatus) {
+						volumeKnown = false
+						volumeReady = false
+						refreshStatus(status)
+					})
+					select {
+					case <-watchContext.Done():
+						return
+					case <-time.After(reconnectDuration):
+					}
+				}
+			}()
+
+			err = nodeClient.EventsWatch(watchContext, func(events <-chan tclient.Event) {
+				for {
+					select {
+					case <-watchContext.Done():
+						return
+					case event, ok := <-events:
+						if !ok {
+							return
+						}
+						if !publish(watchContext, func(status *NodeStatus) {
+							switch msg := event.Payload.(type) {
+							case *machine.SequenceEvent:
+								if msg.Error != nil {
+									status.Sequences[msg.Sequence] = msg.GetError().GetMessage()
+								} else {
+									status.Sequences[msg.Sequence] = msg.GetAction().String()
+								}
+							case *machine.PhaseEvent:
+								status.Phase[msg.GetPhase()] = msg.GetAction().String()
+							case *machine.TaskEvent:
+								status.Tasks[msg.GetTask()] = msg.GetAction().String()
+							case *machine.ServiceStateEvent:
+								health, lastChange := getHealthInfo(msg.GetHealth())
+								status.Services[msg.GetService()] = ServiceStatus{
+									State: msg.GetAction().String(), Message: msg.GetMessage(),
+									Healthy: health, LastChange: lastChange,
+								}
+							case *machine.ConfigLoadErrorEvent:
+								status.Error = fmt.Errorf("config load: %s", msg.GetError())
+							case *machine.ConfigValidationErrorEvent:
+								status.Error = fmt.Errorf("config validation: %s", msg.GetError())
+							case *machine.AddressEvent:
+								status.Addresses = msg.GetAddresses()
+							}
+						}) {
+							return
+						}
+					}
+				}
+			})
+			if watchContext.Err() == nil {
+				if err != nil {
+					log.Debug("Talos event watch failed", "error", err)
+				} else {
+					log.Warn("Talos event watch ended")
+				}
+			}
+			killWatch()
+			<-connectionDone
+			<-statusDone
+			<-volumeDone
+			if err := nodeClient.Close(); err != nil {
+				log.Warn("failed to close node client", "error", err)
+			}
+			publish(controlContext, func(status *NodeStatus) {
+				status.WatcherState = CONNECTION_DISCONNECTED
+				clearMachineStatus(status)
+				status.Installed = false
+			})
 		}
-		closeCtx()
-		killWatch()
 
-		time.Sleep(reconnectDuration)
+		select {
+		case <-controlContext.Done():
+			return
+		case <-time.After(reconnectDuration):
+		}
 	}
 }
 
 func getHealthInfo(h *machine.ServiceHealth) (HealthState, time.Time) {
 	health := HEALTH_UNKNOWN
+	if h == nil {
+		return health, time.Time{}
+	}
 	if !h.Unknown {
 		if h.Healthy {
 			health = HEALTH_OK
@@ -317,4 +540,20 @@ func getHealthInfo(h *machine.ServiceHealth) (HealthState, time.Time) {
 		}
 	}
 	return health, h.LastChange.AsTime()
+}
+
+func isInstalled(ctx context.Context, c *tclient.Client) (bool, error) {
+	// 1. Check if the persistent STATE partition is mounted (proves we are past the PXE install pass)
+	_, err := safe.StateGet[*runtime.MountStatus](
+		ctx,
+		c.COSI,
+		runtime.NewMountStatus(runtime.NamespaceName, constants.StatePartitionLabel).Metadata(),
+	)
+	if err != nil {
+		if state.IsNotFoundError(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to get STATE mount status: %w", err)
+	}
+	return true, nil
 }
