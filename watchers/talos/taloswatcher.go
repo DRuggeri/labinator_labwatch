@@ -241,15 +241,15 @@ func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- Nod
 		} else {
 			go func() {
 				conn := nodeClient.Conn()
-				newState := CONNECTION_DISCONNECTED
 				conn.WaitForStateChange(controlContext, conn.GetState())
 				for {
+					newState := CONNECTION_DISCONNECTED
 					bail := false
 					connState := conn.GetState()
 					switch connState {
 					case connectivity.Connecting:
 					case connectivity.Ready:
-						w.CurrentStatus.WatcherState = CONNECTION_OK
+						newState = CONNECTION_OK
 					case connectivity.Idle:
 						bail = true
 					case connectivity.TransientFailure:

@@ -15,7 +15,7 @@ import (
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	w, err := talos.NewTalosWatcher(context.Background(), "/home/boss/talos/talosconfig", "virtual-2", log)
+	w, err := talos.NewTalosWatcher(context.Background(), "/home/boss/talos/scenarios/virtual-2/talosconfig", "virtual-2", log)
 	if err != nil {
 		panic(err)
 	}
