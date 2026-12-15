@@ -1,7 +1,9 @@
 package talosinitializer
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -11,6 +13,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/DRuggeri/labwatch/lablinkmanager"
@@ -187,7 +191,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	lastLab := string(b)
 	labHasPhysicalNodes := false
 	needDiskWipe := false
-	diskWipeDone := false
+	diskWipeDone := make(chan struct{})
 
 	nodeEndpointMap := map[string]NodeConfig{}
 	hypervisorEndpointMap := map[string]string{}
@@ -240,6 +244,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	// Always consume the callbacks to avoid blocking the main loop
 	go func() {
 		log := i.log.With("operation", "initializerCallbackLoop")
+		diskWipeComplete := false
 		for {
 			select {
 			case <-controlContext.Done():
@@ -254,12 +259,11 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 						}
 					}
 
-					if tmp && !diskWipeDone {
-						// Toggle on diskWipeDone so we can continue spinning
-						// here and consuming channel messages
+					if tmp && !diskWipeComplete {
 						log.Info("disk wipes complete")
-						diskWipeDone = true
 						labMan.EnableLab()
+						diskWipeComplete = true
+						close(diskWipeDone)
 					}
 				}
 			}
@@ -282,9 +286,12 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	i.updateStep(initStatus, "secret gen", log)
 
 	// Set up the configs
-	command := exec.CommandContext(controlContext, filepath.Join(i.nodesDir, scenario, "generate.sh"))
-	result, err := command.CombinedOutput()
+	command := localScriptCommand(controlContext, filepath.Join(i.nodesDir, scenario, "generate.sh"))
+	result, err := runLocalScript(controlContext, command, log)
 	log.Debug("run result", "command", command, "error", err, "output", string(result))
+	if controlContext.Err() != nil {
+		return
+	}
 	if err != nil || !strings.Contains(string(result), "Victory is mine!") {
 		log.Error("secret generation failed", "output", string(result))
 		initStatus.Failed = true
@@ -292,21 +299,27 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 		return
 	}
 
-	if needDiskWipe && !diskWipeDone {
-		i.updateStep(initStatus, "disk wipe", log)
-		for !diskWipeDone {
-			time.Sleep(time.Millisecond * 100)
-		}
-		pMan.TurnOff(powerman.PALL)
-
-		for {
-			if pMan.PortIsOff(powerman.PALL) {
-				break
+	if needDiskWipe {
+		select {
+		case <-diskWipeDone:
+		default:
+			i.updateStep(initStatus, "disk wipe", log)
+			err := finishDiskWipe(controlContext, diskWipeDone,
+				func() error { return pMan.TurnOff(powerman.PALL) },
+				func() bool { return pMan.PortIsOff(powerman.PALL) })
+			if err != nil {
+				if controlContext.Err() == nil {
+					log.Error("failed to finish disk wipe", "error", err)
+					initStatus.Failed = true
+					i.sendStatusUpdate(*initStatus)
+				}
+				return
 			}
-			time.Sleep(time.Millisecond * 100)
+			drainChans()
 		}
-		time.Sleep(time.Second)
-		drainChans()
+	}
+	if controlContext.Err() != nil {
+		return
 	}
 
 	// Boot the boxes! We also set the lastlab so we can know if the disks
@@ -456,6 +469,9 @@ INITLOOP:
 			i.updateStep(initStatus, "bootstrapping", log)
 			log.Info("bootstrapping Kubernetes through control plane node", "node", name)
 			err = BootstrapEtcd(controlContext, i.talosConfig, node.IP, scenario, i.k8sContext, log)
+			if controlContext.Err() != nil {
+				return
+			}
 			if err != nil {
 				log.Error("bootstrapping etcd failed", "error", err.Error())
 				initStatus.Failed = true
@@ -474,6 +490,9 @@ INITLOOP:
 	// Install additional stuff
 	i.updateStep(initStatus, "finalizing", log)
 	err = FinalizeInstall(controlContext, log)
+	if controlContext.Err() != nil {
+		return
+	}
 	if err != nil {
 		log.Error("finalizing install failed", "output", string(result))
 		initStatus.Failed = true
@@ -519,6 +538,92 @@ func (config ScenarioConfig) GetHypervisorsAndNodes() (map[string][]NodeConfig, 
 	}
 
 	return hypervisors, nodes
+}
+
+func waitContext(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
+
+func finishDiskWipe(ctx context.Context, done <-chan struct{}, turnOff func() error, isOff func() bool) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := turnOff(); err != nil {
+		return err
+	}
+	for !isOff() {
+		if err := waitContext(ctx, 100*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	return waitContext(ctx, time.Second)
+}
+
+func localScriptCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var once sync.Once
+	var cancelErr error
+	cmd.Cancel = func() error {
+		once.Do(func() {
+			cancelErr = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if cancelErr == syscall.ESRCH {
+				cancelErr = os.ErrProcessDone
+			}
+		})
+		return cancelErr
+	}
+	cmd.WaitDelay = 2 * time.Second
+	return cmd
+}
+
+func runLocalScript(ctx context.Context, cmd *exec.Cmd, log *slog.Logger) ([]byte, error) {
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	cancel := func() {
+		if err := cmd.Cancel(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			log.Error("failed to stop script process group", "command", cmd, "error", err)
+		}
+	}
+	// Keep watching after the script exits while descendants still hold its output pipes.
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			cancel()
+		case <-done:
+		}
+	}()
+
+	err := cmd.Wait()
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
+		cancel()
+	}
+	close(done)
+	<-watcherDone
+	if ctx.Err() != nil {
+		return output.Bytes(), ctx.Err()
+	}
+	return output.Bytes(), err
 }
 
 func StartVMsOnHypervisor(ctx context.Context, ip string, nodes []NodeConfig, log *slog.Logger) {
@@ -661,18 +766,18 @@ func BootstrapEtcd(ctx context.Context, talosConfig string, ip string, talosCont
 
 	//Wait for port 6443 and then 50000 in case node is restarting and still coming up
 	ports := []int{6443, 50000}
+	dialer := net.Dialer{Timeout: time.Second}
 	for _, port := range ports {
 		for {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-			}
-
-			conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ip, port), time.Second)
+			conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", ip, port))
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				log.Debug("unable to connect", "target", fmt.Sprintf("%s:%d", ip, port), "error", err.Error())
-				time.Sleep(time.Second)
+				if err := waitContext(ctx, time.Second); err != nil {
+					return err
+				}
 			} else {
 				conn.Close()
 				break
@@ -701,8 +806,8 @@ func BootstrapEtcd(ctx context.Context, talosConfig string, ip string, talosCont
 
 func FinalizeInstall(ctx context.Context, log *slog.Logger) error {
 	log.Info("finalizing installation with post-install script")
-	command := exec.CommandContext(ctx, "bash", "/home/boss/kube/post-install.sh")
-	result, err := command.CombinedOutput()
+	command := localScriptCommand(ctx, "bash", "/home/boss/kube/post-install.sh")
+	result, err := runLocalScript(ctx, command, log)
 	log.Debug("run result", "command", command, "error", err, "output", string(result))
 	if err != nil {
 		log.Error("failed to run post-install.sh", "output", string(result))
