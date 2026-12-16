@@ -359,7 +359,10 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	}
 
 	tInfo := make(chan map[string]talos.NodeStatus)
-	go tWatcher.Watch(tWatcherCtx, tInfo)
+	go func() {
+		defer close(tInfo)
+		tWatcher.Watch(tWatcherCtx, tInfo)
+	}()
 
 	// grab the list of items we are waiting on
 	waitingHypervisors := maps.Clone(hypervisorEndpointMap)
@@ -368,7 +371,15 @@ INITLOOP:
 		select {
 		case <-controlContext.Done():
 			return
-		case s := <-tInfo:
+		case s, ok := <-tInfo:
+			if !ok {
+				if controlContext.Err() == nil {
+					log.Error("Talos watcher stopped unexpectedly")
+					initStatus.Failed = true
+					i.sendStatusUpdate(*initStatus)
+				}
+				return
+			}
 			log.Debug("talos status change detected", "status", s)
 			statusCopy := make(map[string]talos.NodeStatus)
 			for k, v := range s {
