@@ -27,7 +27,7 @@ func main() {
 	time.Sleep(2 * time.Second)
 
 	activeLab := "virtual-2"
-	initializer, err := talosinitializer.NewTalosInitializer("/home/boss/.talos/config", "/home/boss/talos/scenarios/configs.yaml", "/home/boss/talos/scenarios", "koob", log)
+	initializer, err := talosinitializer.NewTalosInitializer("/home/boss/talos/scenarios/configs.yaml", "/home/boss/talos/scenarios", "koob", log)
 	if err != nil {
 		panic(err)
 	}

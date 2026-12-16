@@ -21,6 +21,7 @@ import (
 	"github.com/DRuggeri/labwatch/powerman"
 	"github.com/DRuggeri/labwatch/watchers/callbacks"
 	"github.com/DRuggeri/labwatch/watchers/port"
+	"github.com/DRuggeri/labwatch/watchers/talos"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,16 +30,15 @@ import (
 )
 
 type TalosInitializer struct {
-	talosConfig    string
-	scenarioConfig map[string]ScenarioConfig
-	nodesDir       string
-	lastLabFile    string
-	lastStepStart  time.Time
-	log            *slog.Logger
-	k8sContext     string
-	portStatuses   chan port.PortStatus
-	cbStatuses     chan callbacks.CallbackStatus
-	statusChan     chan InitializerStatus
+	scenarioConfig   map[string]ScenarioConfig
+	scenariosBaseDir string
+	lastLabFile      string
+	lastStepStart    time.Time
+	log              *slog.Logger
+	k8sContext       string
+	portStatuses     chan port.PortStatus
+	cbStatuses       chan callbacks.CallbackStatus
+	statusChan       chan InitializerStatus
 }
 
 type InitializerStatus struct {
@@ -74,7 +74,7 @@ type HypervisorInfo struct {
 	MAC string `yaml:"mac"`
 }
 
-func NewTalosInitializer(talosConfigFile string, scenarioConfigFile string, scenarioNodesDir string, k8sContext string, log *slog.Logger) (*TalosInitializer, error) {
+func NewTalosInitializer(scenarioConfigFile string, scenariosBaseDir string, k8sContext string, log *slog.Logger) (*TalosInitializer, error) {
 	d, err := os.ReadFile(scenarioConfigFile)
 	if err != nil {
 		return nil, err
@@ -94,7 +94,7 @@ func NewTalosInitializer(talosConfigFile string, scenarioConfigFile string, scen
 			}
 
 			nodeCfg.Name = name
-			nodeCfg.configFile = filepath.Join(scenarioNodesDir, scenarioName, fmt.Sprintf("node-%s.yaml", name))
+			nodeCfg.configFile = filepath.Join(scenariosBaseDir, scenarioName, fmt.Sprintf("node-%s.yaml", name))
 		}
 	}
 
@@ -105,15 +105,14 @@ func NewTalosInitializer(talosConfigFile string, scenarioConfigFile string, scen
 	log.Info("TalosInitializer configured", "scenarios", valid)
 
 	return &TalosInitializer{
-		talosConfig:    talosConfigFile,
-		scenarioConfig: cfg,
-		nodesDir:       scenarioNodesDir,
-		lastLabFile:    filepath.Join(scenarioNodesDir, "lastlab"),
-		k8sContext:     k8sContext,
-		log:            log.With("operation", "TalosInitializer"),
-		portStatuses:   make(chan port.PortStatus, 5),
-		cbStatuses:     make(chan callbacks.CallbackStatus, 5),
-		statusChan:     make(chan InitializerStatus, 5),
+		scenarioConfig:   cfg,
+		scenariosBaseDir: scenariosBaseDir,
+		lastLabFile:      filepath.Join(scenariosBaseDir, "lastlab"),
+		k8sContext:       k8sContext,
+		log:              log.With("operation", "TalosInitializer"),
+		portStatuses:     make(chan port.PortStatus, 5),
+		cbStatuses:       make(chan callbacks.CallbackStatus, 5),
+		statusChan:       make(chan InitializerStatus, 5),
 	}, nil
 }
 
@@ -184,8 +183,13 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 		log.Error("scenario does not exist")
 		return
 	}
+	talosConfig := filepath.Join(i.scenariosBaseDir, scenario, "talosconfig")
 
 	hypervisors, nodeNames := config.GetHypervisorsAndNodes()
+	nodeNameByIP := make(map[string]string, len(nodeNames))
+	for _, name := range nodeNames {
+		nodeNameByIP[config.Nodes[name].IP] = name
+	}
 
 	b, _ := os.ReadFile(i.lastLabFile)
 	lastLab := string(b)
@@ -195,6 +199,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 
 	nodeEndpointMap := map[string]NodeConfig{}
 	hypervisorEndpointMap := map[string]string{}
+	waitingNodes := map[string]NodeConfig{}
 	diskWipeMap := map[string]NodeConfig{}
 
 	i.lastStepStart = time.Now()
@@ -221,6 +226,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	for _, name := range nodeNames {
 		node := config.Nodes[name]
 		nodeEndpointMap[fmt.Sprintf("%s:50000", node.IP)] = node
+		waitingNodes[name] = node
 
 		// Physical or hypervisor nodes are bare metal so their disk needs to be
 		// wiped before launching a lab using a physical Talos node. This is only
@@ -286,7 +292,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	i.updateStep(initStatus, "secret gen", log)
 
 	// Set up the configs
-	command := localScriptCommand(controlContext, filepath.Join(i.nodesDir, scenario, "generate.sh"))
+	command := localScriptCommand(controlContext, filepath.Join(i.scenariosBaseDir, scenario, "generate.sh"))
 	result, err := runLocalScript(controlContext, command, log)
 	log.Debug("run result", "command", command, "error", err, "output", string(result))
 	if controlContext.Err() != nil {
@@ -341,14 +347,60 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	nextDebugStatus := time.Now().Add(5 * time.Second)
 	currentStatus := port.PortStatus{}
 
+	tWatcherCtx, tWatcherStop := context.WithCancel(controlContext)
+	defer tWatcherStop()
+	tWatcher, err := talos.NewTalosWatcher(tWatcherCtx, talosConfig, scenario, log)
+	if err != nil {
+		log.Error("creating talos watcher failed", "error", err.Error())
+		initStatus.Failed = true
+		i.sendStatusUpdate(*initStatus)
+		return
+
+	}
+
+	tInfo := make(chan map[string]talos.NodeStatus)
+	go tWatcher.Watch(tWatcherCtx, tInfo)
+
 	// grab the list of items we are waiting on
 	waitingHypervisors := maps.Clone(hypervisorEndpointMap)
-	waitingNodes := maps.Clone(nodeEndpointMap)
 INITLOOP:
 	for {
 		select {
 		case <-controlContext.Done():
 			return
+		case s := <-tInfo:
+			log.Debug("talos status change detected", "status", s)
+			statusCopy := make(map[string]talos.NodeStatus)
+			for k, v := range s {
+				statusCopy[k] = v.Clone()
+			}
+
+			for ip, status := range statusCopy {
+				if status.Stage == talos.STAGE_RUNNING && status.Installed {
+					if node, ok := nodeNameByIP[ip]; ok {
+						if _, ok := waitingNodes[node]; ok {
+							log.Info("node is up", "name", node)
+							initStatus.InitializedNodes++
+							delete(waitingNodes, node)
+						}
+					} else {
+						log.Warn("talos watcher saw an unexpected IP come up", "ip", ip)
+					}
+				}
+			}
+
+			// All done initializing stuff?
+			if len(waitingHypervisors) == 0 {
+				step = "booting-nodes"
+				if len(waitingNodes) == 0 {
+					break INITLOOP
+				}
+			} else {
+				step = "booting-hypervisors"
+			}
+
+			i.updateStep(initStatus, step, log)
+			i.sendStatusUpdate(*initStatus)
 		case s := <-i.portStatuses:
 			log.Debug("port status change detected", "status", s)
 			endpointsUp := []string{}
@@ -380,10 +432,8 @@ INITLOOP:
 					log.Warn("hypervisor is down after reporting up", "ip", ip)
 					waitingHypervisors[endpoint] = hypervisorEndpointMap[endpoint]
 					initStatus.InitializedHypervisors--
-				} else if node, ok := waitingNodes[endpoint]; !ok {
+				} else if node, ok := nodeEndpointMap[endpoint]; !ok {
 					log.Warn("node is down after reporting up", "name", node.Name)
-					waitingNodes[endpoint] = nodeEndpointMap[endpoint]
-					initStatus.InitializedNodes--
 				} else {
 					log.Error("discarding port down information because it is not a known hypervisor or node", "endpoint", endpoint)
 				}
@@ -396,11 +446,8 @@ INITLOOP:
 					initStatus.InitializedHypervisors++
 					go StartVMsOnHypervisor(controlContext, hypervisorAddr, hypervisors[ip], log)
 
-				} else if node, ok := waitingNodes[endpoint]; ok {
-					log.Info("node is up", "name", node.Name)
-					delete(waitingNodes, endpoint)
-					initStatus.InitializedNodes++
-					//ConfigureNode(node.IP, node.configFile, scenario, log)
+				} else if node, ok := nodeEndpointMap[endpoint]; ok {
+					log.Debug("node IP is up", "name", node.Name)
 				} else {
 					log.Error("discarding port up information because it is not a known hypervisor or node", "endpoint", endpoint)
 				}
@@ -468,7 +515,7 @@ INITLOOP:
 		if node.Role == "controlplane" {
 			i.updateStep(initStatus, "bootstrapping", log)
 			log.Info("bootstrapping Kubernetes through control plane node", "node", name)
-			err = BootstrapEtcd(controlContext, i.talosConfig, node.IP, scenario, i.k8sContext, log)
+			err = BootstrapEtcd(controlContext, talosConfig, node.IP, scenario, i.k8sContext, log)
 			if controlContext.Err() != nil {
 				return
 			}

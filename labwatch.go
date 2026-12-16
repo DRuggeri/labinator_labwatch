@@ -60,7 +60,6 @@ type LabwatchConfig struct {
 	LogPath             string                         `yaml:"log-path"`
 	LogTrace            bool                           `yaml:"log-trace"`
 	LogFilters          []string                       `yaml:"log-filters"`
-	TalosConfigFile     string                         `yaml:"talos-config"`
 	TalosScenarioConfig string                         `yaml:"talos-scenario-config"`
 	TalosScenariosDir   string                         `yaml:"talos-scenarios-directory"`
 	PowerManagerPort    string                         `yaml:"powermanager-port"`
@@ -109,7 +108,6 @@ func main() {
 		LokiQuery:           `{ host_name =~ ".+" } | json`,
 		LogPath:             "/var/log/tmplog/otelcol.jsonl",
 		LogTrace:            false,
-		TalosConfigFile:     "/home/boss/.talos/config",
 		PowerManagerPort:    "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0",
 		StatusinatorPort:    "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_98:3D:AE:E9:29:08-if00",
 		RouterBaseURL:       "https://192.168.122.1/",
@@ -162,7 +160,7 @@ func main() {
 	var initializerCancel context.CancelFunc
 	var initializerDone chan struct{}
 	var initializerMutex sync.Mutex
-	initializer, err := talosinitializer.NewTalosInitializer(cfg.TalosConfigFile, cfg.TalosScenarioConfig, cfg.TalosScenariosDir, "koob", log)
+	initializer, err := talosinitializer.NewTalosInitializer(cfg.TalosScenarioConfig, cfg.TalosScenariosDir, "koob", log)
 	if err != nil {
 		log.Error("failed to create the Talos initializer", "error", err.Error())
 		os.Exit(1)
