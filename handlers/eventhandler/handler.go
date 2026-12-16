@@ -75,14 +75,10 @@ func (h *EventReceiveHandler) BroadcastEvent(event common.LogEvent) {
 			case ch <- event:
 				// Successfully sent
 			default:
-				// Channel full, skip this client to avoid blocking
-				level := slog.LevelWarn
-
 				// Statusinator is known to fall behind during lots of logging
-				if id == "statusinator" {
-					level = slog.LevelDebug
+				if id != "statusinator" {
+					h.log.Log(context.Background(), slog.LevelWarn, "event client channel full, skipping", "id", id)
 				}
-				h.log.Log(context.Background(), level, "event client channel full, skipping", "id", id)
 			}
 		}
 	} else {
