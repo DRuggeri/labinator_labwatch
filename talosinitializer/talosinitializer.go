@@ -95,6 +95,7 @@ func NewTalosInitializer(scenarioConfigFile string, scenariosBaseDir string, k8s
 
 			nodeCfg.Name = name
 			nodeCfg.configFile = filepath.Join(scenariosBaseDir, scenarioName, fmt.Sprintf("node-%s.yaml", name))
+			scenarioCfg.Nodes[name] = nodeCfg
 		}
 	}
 
@@ -114,6 +115,27 @@ func NewTalosInitializer(scenarioConfigFile string, scenariosBaseDir string, k8s
 		cbStatuses:       make(chan callbacks.CallbackStatus, 5),
 		statusChan:       make(chan InitializerStatus, 5),
 	}, nil
+}
+
+func (i *TalosInitializer) GetTalosNodeNames(scenario string) (map[string]string, error) {
+	config, ok := i.scenarioConfig[scenario]
+	if !ok {
+		return nil, fmt.Errorf("scenario %q does not exist", scenario)
+	}
+	names := make(map[string]string)
+	for name, node := range config.Nodes {
+		if node.Type == "hypervisor" {
+			continue
+		}
+		if node.IP == "" {
+			return nil, fmt.Errorf("node %q has no IP address", name)
+		}
+		if previous, exists := names[node.IP]; exists {
+			return nil, fmt.Errorf("nodes %q and %q share IP address %q", previous, name, node.IP)
+		}
+		names[node.IP] = name
+	}
+	return names, nil
 }
 
 func (i *TalosInitializer) GetWatchEndpoints(scenario string) ([]string, error) {
@@ -186,9 +208,11 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	talosConfig := filepath.Join(i.scenariosBaseDir, scenario, "talosconfig")
 
 	hypervisors, nodeNames := config.GetHypervisorsAndNodes()
-	nodeNameByIP := make(map[string]string, len(nodeNames))
-	for _, name := range nodeNames {
-		nodeNameByIP[config.Nodes[name].IP] = name
+	nodeNameByIP, err := i.GetTalosNodeNames(scenario)
+	if err != nil {
+		log.Error("invalid node names", "error", err)
+		i.sendStatusUpdate(InitializerStatus{LabName: scenario, Failed: true})
+		return
 	}
 
 	b, _ := os.ReadFile(i.lastLabFile)
@@ -349,7 +373,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 
 	tWatcherCtx, tWatcherStop := context.WithCancel(controlContext)
 	defer tWatcherStop()
-	tWatcher, err := talos.NewTalosWatcher(tWatcherCtx, talosConfig, scenario, log)
+	tWatcher, err := talos.NewTalosWatcher(tWatcherCtx, talosConfig, scenario, nodeNameByIP, log)
 	if err != nil {
 		log.Error("creating talos watcher failed", "error", err.Error())
 		initStatus.Failed = true
@@ -387,16 +411,17 @@ INITLOOP:
 			}
 
 			for ip, status := range statusCopy {
-				if status.Stage == talos.STAGE_RUNNING && status.Installed {
-					if node, ok := nodeNameByIP[ip]; ok {
-						if _, ok := waitingNodes[node]; ok {
-							log.Info("node is up", "name", node)
-							initStatus.InitializedNodes++
-							delete(waitingNodes, node)
-						}
-					} else {
-						log.Warn("talos watcher saw an unexpected IP come up", "ip", ip)
+				if status.WatcherState != talos.CONNECTION_OK || !status.Installed {
+					continue
+				}
+				if node, ok := nodeNameByIP[ip]; ok {
+					if _, waiting := waitingNodes[node]; waiting {
+						log.Info("node is up", "name", node)
+						initStatus.InitializedNodes++
+						delete(waitingNodes, node)
 					}
+				} else {
+					log.Warn("talos watcher saw an unexpected IP come up", "ip", ip)
 				}
 			}
 

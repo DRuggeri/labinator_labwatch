@@ -12,6 +12,31 @@ import (
 	"time"
 )
 
+func TestInitializerDerivesNamesFromScenarioKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "configs.yaml")
+	data := []byte("example:\n  nodes:\n    node-one:\n      ip: 192.0.2.1\n      type: virtual\n    hypervisor:\n      ip: 192.0.2.2\n      type: hypervisor\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	initializer, err := NewTalosInitializer(path, dir, "", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := initializer.GetTalosNodeNames("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || names["192.0.2.1"] != "node-one" {
+		t.Fatalf("unexpected expected names: %v", names)
+	}
+	_, nodes := initializer.scenarioConfig["example"].GetHypervisorsAndNodes()
+	if len(nodes) != 1 || nodes[0] != "node-one" {
+		t.Fatalf("unexpected node names: %v", nodes)
+	}
+}
+
 func TestFinishDiskWipeCancellation(t *testing.T) {
 	t.Run("waiting for wipe", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())

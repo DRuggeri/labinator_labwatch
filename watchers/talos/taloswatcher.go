@@ -9,14 +9,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cosi-project/runtime/pkg/safe"
+	"github.com/cosi-project/runtime/pkg/resource"
 	"github.com/cosi-project/runtime/pkg/state"
 	"github.com/siderolabs/talos/pkg/machinery/api/machine"
 	tclient "github.com/siderolabs/talos/pkg/machinery/client"
 	tcconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
-	"github.com/siderolabs/talos/pkg/machinery/constants"
-	"github.com/siderolabs/talos/pkg/machinery/resources/block"
-	"github.com/siderolabs/talos/pkg/machinery/resources/runtime"
+	configresource "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
@@ -26,22 +24,23 @@ import (
 // SEE: https://github.com/siderolabs/talos/blob/main/pkg/machinery/client/client.go
 // SEE: https://github.com/siderolabs/talos/blob/main/cmd/talosctl/cmd/talos/events.go
 var reconnectDuration = time.Duration(250) * time.Millisecond
-var sleepDuration = time.Duration(250) * time.Millisecond
 
 type TalosWatcher struct {
-	configFile   string
-	clusterName  string
-	config       *tcconfig.Config
-	client       *tclient.Client
-	Status       map[string]NodeStatus
-	talosContext *tcconfig.Context
-	watchers     map[string]NodeWatcher
-	internalChan chan NodeStatus
-	log          *slog.Logger
+	configFile    string
+	clusterName   string
+	config        *tcconfig.Config
+	client        *tclient.Client
+	Status        map[string]NodeStatus
+	talosContext  *tcconfig.Context
+	watchers      map[string]NodeWatcher
+	expectedNames map[string]string
+	internalChan  chan NodeStatus
+	log           *slog.Logger
 }
 
 type NodeWatcher struct {
 	CurrentStatus NodeStatus
+	expectedName  string
 	configOpts    []tclient.OptionFunc
 	log           *slog.Logger
 }
@@ -126,13 +125,15 @@ type ConnectionState string
 const CONNECTION_OK ConnectionState = "connected"
 const CONNECTION_DISCONNECTED ConnectionState = "disconnected"
 
-func NewTalosWatcher(ctx context.Context, configFile string, clusterName string, log *slog.Logger) (*TalosWatcher, error) {
+func NewTalosWatcher(ctx context.Context, configFile string, clusterName string, expectedNames map[string]string, log *slog.Logger) (*TalosWatcher, error) {
 	w := &TalosWatcher{
-		clusterName:  clusterName,
-		Status:       map[string]NodeStatus{},
-		watchers:     map[string]NodeWatcher{},
-		internalChan: make(chan NodeStatus),
-		log:          log.With("operation", "TalosWatcher"),
+		clusterName:   clusterName,
+		configFile:    configFile,
+		expectedNames: maps.Clone(expectedNames),
+		Status:        map[string]NodeStatus{},
+		watchers:      map[string]NodeWatcher{},
+		internalChan:  make(chan NodeStatus),
+		log:           log.With("operation", "TalosWatcher"),
 	}
 
 	cfg, err := tcconfig.Open(configFile)
@@ -143,6 +144,26 @@ func NewTalosWatcher(ctx context.Context, configFile string, clusterName string,
 
 	if err := w.ValidCluster(clusterName); err != nil {
 		return nil, err
+	}
+
+	nodes := cfg.Contexts[clusterName].Nodes
+	if len(nodes) == 0 {
+		return nil, fmt.Errorf("no nodes defined for Talos context %q", clusterName)
+	}
+	seen := make(map[string]bool, len(nodes))
+	for _, node := range nodes {
+		if seen[node] {
+			return nil, fmt.Errorf("duplicate node %q in Talos context %q", node, clusterName)
+		}
+		if w.expectedNames[node] == "" {
+			return nil, fmt.Errorf("missing expected hostname for Talos node %q", node)
+		}
+		seen[node] = true
+	}
+	for node := range w.expectedNames {
+		if !seen[node] {
+			return nil, fmt.Errorf("expected node %q is absent from Talos context %q", node, clusterName)
+		}
 	}
 
 	return w, nil
@@ -182,6 +203,7 @@ func (w *TalosWatcher) Watch(controlContext context.Context, resultChan chan<- m
 		backoffConfig.MaxDelay = time.Duration(1) * time.Second
 
 		nodeWatcher := NodeWatcher{
+			expectedName: w.expectedNames[nodeName],
 			CurrentStatus: NodeStatus{
 				WatcherState:    CONNECTION_DISCONNECTED,
 				Node:            nodeName,
@@ -264,11 +286,13 @@ func watchMachineStatus(ctx context.Context, node string, source state.CoreState
 	}
 }
 
-func watchStateVolume(ctx context.Context, node string, source state.CoreStateWatcher, update func(*block.VolumeStatus)) error {
+func watchResource[T interface {
+	resource.Resource
+	comparable
+}](ctx context.Context, node string, source state.CoreStateWatcher, pointer resource.Pointer, name string, update func(T)) error {
 	events := make(chan state.Event)
-	volume := block.NewVolumeStatus(block.NamespaceName, constants.StatePartitionLabel)
-	if err := source.Watch(tclient.WithNode(ctx, node), volume.Metadata(), events); err != nil {
-		return fmt.Errorf("start STATE volume watch: %w", err)
+	if err := source.Watch(tclient.WithNode(ctx, node), pointer, events); err != nil {
+		return fmt.Errorf("start %s watch: %w", name, err)
 	}
 
 	for {
@@ -277,22 +301,24 @@ func watchStateVolume(ctx context.Context, node string, source state.CoreStateWa
 			return ctx.Err()
 		case event, ok := <-events:
 			if !ok {
-				return fmt.Errorf("STATE volume watch closed")
+				return fmt.Errorf("%s watch closed", name)
 			}
 			switch event.Type {
 			case state.Created, state.Updated:
-				status, ok := event.Resource.(*block.VolumeStatus)
-				if !ok || status == nil {
-					return fmt.Errorf("unexpected STATE volume resource: %T", event.Resource)
+				status, ok := event.Resource.(T)
+				var zero T
+				if !ok || status == zero {
+					return fmt.Errorf("unexpected %s resource: %T", name, event.Resource)
 				}
 				update(status)
 			case state.Destroyed:
-				update(nil)
+				var zero T
+				update(zero)
 			case state.Errored:
 				if event.Error == nil {
-					return fmt.Errorf("STATE volume watch reported an error without details")
+					return fmt.Errorf("%s watch reported an error without details", name)
 				}
-				return fmt.Errorf("STATE volume watch: %w", event.Error)
+				return fmt.Errorf("%s watch: %w", name, event.Error)
 			}
 		}
 	}
@@ -359,16 +385,9 @@ func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- Nod
 			log.Error("error creating node client", "error", err)
 			killWatch()
 		} else {
-			var machineStatus *talosruntime.MachineStatus
-			var volumeKnown, volumeReady bool
-			refreshStatus := func(status *NodeStatus) {
-				status.Installed = volumeKnown && volumeReady
-				// Do not report RUNNING with an unverified installation value.
-				if machineStatus != nil && machineStatus.TypedSpec().Stage == talosruntime.MachineStageRunning && !volumeKnown {
-					clearMachineStatus(status)
-					return
-				}
-				applyMachineStatus(status, machineStatus)
+			var hostnameMatches, installationComplete bool
+			refreshInstalled := func(status *NodeStatus) {
+				status.Installed = hostnameMatches && installationComplete
 			}
 			connectionDone := make(chan struct{})
 			go func() {
@@ -425,8 +444,7 @@ func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- Nod
 					statusCtx, cancel := context.WithCancel(watchContext)
 					err := watchMachineStatus(statusCtx, node, nodeClient.COSI, func(current *talosruntime.MachineStatus) {
 						publish(statusCtx, func(status *NodeStatus) {
-							machineStatus = current
-							refreshStatus(status)
+							applyMachineStatus(status, current)
 						})
 					})
 					cancel()
@@ -435,8 +453,7 @@ func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- Nod
 					}
 					log.Debug("machine status watch failed", "error", err)
 					publish(watchContext, func(status *NodeStatus) {
-						machineStatus = nil
-						refreshStatus(status)
+						clearMachineStatus(status)
 					})
 					select {
 					case <-watchContext.Done():
@@ -446,30 +463,64 @@ func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- Nod
 				}
 			}()
 
-			volumeDone := make(chan struct{})
+			configDone := make(chan struct{})
 			go func() {
-				defer close(volumeDone)
+				defer close(configDone)
 				for watchContext.Err() == nil {
-					volumeCtx, cancel := context.WithCancel(watchContext)
-					err := watchStateVolume(volumeCtx, node, nodeClient.COSI, func(volume *block.VolumeStatus) {
-						if volume != nil && volume.TypedSpec().Phase == block.VolumePhaseFailed {
-							log.Debug("STATE volume failed", "error", volume.TypedSpec().ErrorMessage)
-						}
-						publish(volumeCtx, func(status *NodeStatus) {
-							volumeKnown = volume != nil && (volume.TypedSpec().Phase == block.VolumePhaseReady || volume.TypedSpec().Phase == block.VolumePhaseMissing)
-							volumeReady = volumeKnown && volume.TypedSpec().Phase == block.VolumePhaseReady
-							refreshStatus(status)
+					configCtx, cancel := context.WithCancel(watchContext)
+					pointer := resource.NewMetadata(configresource.NamespaceName, configresource.MachineConfigType, configresource.ActiveID, resource.VersionUndefined)
+					err := watchResource(configCtx, node, nodeClient.COSI, pointer, "active machine config", func(config *configresource.MachineConfig) {
+						publish(configCtx, func(status *NodeStatus) {
+							hostnameMatches = false
+							if config != nil && config.Config() != nil {
+								hostname := config.Config().NetworkHostnameConfig()
+								hostnameMatches = hostname != nil && hostname.Hostname() == w.expectedName
+								if hostname != nil && !hostnameMatches {
+									log.Debug("active machine config hostname does not match", "expected", w.expectedName, "actual", hostname.Hostname())
+								}
+							}
+							refreshInstalled(status)
 						})
 					})
 					cancel()
 					if watchContext.Err() != nil {
 						return
 					}
-					log.Debug("STATE volume watch failed", "error", err)
+					log.Debug("active machine config watch failed", "error", err)
 					publish(watchContext, func(status *NodeStatus) {
-						volumeKnown = false
-						volumeReady = false
-						refreshStatus(status)
+						hostnameMatches = false
+						refreshInstalled(status)
+					})
+					select {
+					case <-watchContext.Done():
+						return
+					case <-time.After(reconnectDuration):
+					}
+				}
+			}()
+
+			installDone := make(chan struct{})
+			go func() {
+				defer close(installDone)
+				for watchContext.Err() == nil {
+					installCtx, cancel := context.WithCancel(watchContext)
+					err := watchResource(installCtx, node, nodeClient.COSI, talosruntime.NewUnattendedInstallStatus().Metadata(), "unattended install status", func(install *talosruntime.UnattendedInstallStatus) {
+						if install != nil && install.TypedSpec().Phase == talosruntime.UnattendedInstallPhaseFailed {
+							log.Warn("unattended installation failed", "error", install.TypedSpec().Error)
+						}
+						publish(installCtx, func(status *NodeStatus) {
+							installationComplete = install != nil && install.TypedSpec().Phase == talosruntime.UnattendedInstallPhaseInstalled
+							refreshInstalled(status)
+						})
+					})
+					cancel()
+					if watchContext.Err() != nil {
+						return
+					}
+					log.Debug("unattended install status watch failed", "error", err)
+					publish(watchContext, func(status *NodeStatus) {
+						installationComplete = false
+						refreshInstalled(status)
 					})
 					select {
 					case <-watchContext.Done():
@@ -529,7 +580,8 @@ func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- Nod
 			killWatch()
 			<-connectionDone
 			<-statusDone
-			<-volumeDone
+			<-configDone
+			<-installDone
 			if err := nodeClient.Close(); err != nil {
 				log.Warn("failed to close node client", "error", err)
 			}
@@ -561,20 +613,4 @@ func getHealthInfo(h *machine.ServiceHealth) (HealthState, time.Time) {
 		}
 	}
 	return health, h.LastChange.AsTime()
-}
-
-func isInstalled(ctx context.Context, c *tclient.Client) (bool, error) {
-	// 1. Check if the persistent STATE partition is mounted (proves we are past the PXE install pass)
-	_, err := safe.StateGet[*runtime.MountStatus](
-		ctx,
-		c.COSI,
-		runtime.NewMountStatus(runtime.NamespaceName, constants.StatePartitionLabel).Metadata(),
-	)
-	if err != nil {
-		if state.IsNotFoundError(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("failed to get STATE mount status: %w", err)
-	}
-	return true, nil
 }

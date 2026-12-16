@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,13 +16,34 @@ import (
 	cosiserver "github.com/cosi-project/runtime/pkg/state/protobuf/server"
 	"github.com/siderolabs/talos/pkg/machinery/api/machine"
 	tclient "github.com/siderolabs/talos/pkg/machinery/client"
-	"github.com/siderolabs/talos/pkg/machinery/constants"
-	"github.com/siderolabs/talos/pkg/machinery/resources/block"
+	"github.com/siderolabs/talos/pkg/machinery/config/configloader"
+	configresource "github.com/siderolabs/talos/pkg/machinery/resources/config"
 	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/anypb"
 )
+
+func TestNewTalosWatcherRequiresExpectedNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "talosconfig")
+	if err := os.WriteFile(path, []byte("context: lab\ncontexts:\n  lab:\n    nodes: [192.0.2.1, 192.0.2.2]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, names := range []map[string]string{
+		nil,
+		{"192.0.2.1": "one"},
+		{"192.0.2.1": "one", "192.0.2.2": "two", "192.0.2.3": "extra"},
+	} {
+		if _, err := NewTalosWatcher(context.Background(), path, "lab", names, log); err == nil {
+			t.Fatalf("accepted invalid expected names: %v", names)
+		}
+	}
+	names := map[string]string{"192.0.2.1": "one", "192.0.2.2": "two"}
+	if _, err := NewTalosWatcher(context.Background(), path, "lab", names, log); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestMachineStatusWatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -145,16 +167,28 @@ func TestNodeWatcherReconnectsMachineStatus(t *testing.T) {
 	defer cancel()
 	source := inmem.NewState()
 	initial := talosruntime.NewMachineStatus()
-	initial.TypedSpec().Stage = talosruntime.MachineStageRunning
+	initial.TypedSpec().Stage = talosruntime.MachineStageBooting
 	initial.TypedSpec().Status.UnmetConditions = []talosruntime.UnmetCondition{{Name: "services", Reason: "initial"}}
 	if err := source.Create(ctx, initial); err != nil {
 		t.Fatal(err)
 	}
 
 	phases := make(chan string)
-	volume := block.NewVolumeStatus(block.NamespaceName, constants.StatePartitionLabel)
-	volume.TypedSpec().Phase = block.VolumePhaseWaiting
-	if err := source.Create(ctx, volume); err != nil {
+	install := talosruntime.NewUnattendedInstallStatus()
+	install.TypedSpec().Phase = talosruntime.UnattendedInstallPhaseWaitingForReboot
+	if err := source.Create(ctx, install); err != nil {
+		t.Fatal(err)
+	}
+	newConfig := func(hostname string) *configresource.MachineConfig {
+		t.Helper()
+		provider, err := configloader.NewFromBytes([]byte("apiVersion: v1alpha1\nkind: HostnameConfig\nhostname: " + hostname + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return configresource.NewMachineConfig(provider)
+	}
+	config := newConfig("node")
+	if err := source.Create(ctx, config); err != nil {
 		t.Fatal(err)
 	}
 	socket := filepath.Join(t.TempDir(), "talos.sock")
@@ -174,6 +208,7 @@ func TestNodeWatcherReconnectsMachineStatus(t *testing.T) {
 	server := startServer()
 
 	watcher := NodeWatcher{
+		expectedName: "node",
 		CurrentStatus: NodeStatus{
 			Node: "node", WatcherState: CONNECTION_DISCONNECTED, Stage: "unknown",
 			Phase: map[string]string{}, Tasks: map[string]string{},
@@ -196,9 +231,6 @@ func TestNodeWatcherReconnectsMachineStatus(t *testing.T) {
 		for {
 			select {
 			case got := <-updates:
-				if got.Stage == STAGE_RUNNING && !installed && want == CONNECTION_OK && stage == "unknown" {
-					t.Fatalf("published RUNNING before STATE volume was determined: %+v", got)
-				}
 				if got.WatcherState == want && got.Stage == stage && got.Installed == installed && (phase == "" || got.Phase[phase] == "START") {
 					return
 				}
@@ -208,34 +240,59 @@ func TestNodeWatcherReconnectsMachineStatus(t *testing.T) {
 		}
 	}
 
-	await(CONNECTION_OK, "unknown", "second", false)
-	setVolumePhase := func(phase block.VolumePhase) {
+	await(CONNECTION_OK, "BOOTING", "second", false)
+	setInstallPhase := func(phase talosruntime.UnattendedInstallPhase) {
 		t.Helper()
-		current, err := source.Get(ctx, volume.Metadata())
+		current, err := source.Get(ctx, install.Metadata())
 		if err != nil {
 			t.Fatal(err)
 		}
-		current.(*block.VolumeStatus).TypedSpec().Phase = phase
+		current.(*talosruntime.UnattendedInstallStatus).TypedSpec().Phase = phase
 		if err := source.Update(ctx, current); err != nil {
 			t.Fatal(err)
 		}
 	}
-	setVolumePhase(block.VolumePhaseReady)
-	await(CONNECTION_OK, "RUNNING", "second", true)
-	setVolumePhase(block.VolumePhaseMissing)
-	await(CONNECTION_OK, "RUNNING", "second", false)
-	setVolumePhase(block.VolumePhaseReady)
-	await(CONNECTION_OK, "RUNNING", "second", true)
-	if err := source.Destroy(ctx, volume.Metadata()); err != nil {
+	setInstallPhase(talosruntime.UnattendedInstallPhaseInstalled)
+	await(CONNECTION_OK, "BOOTING", "second", true)
+	setInstallPhase(talosruntime.UnattendedInstallPhaseWaitingForReboot)
+	await(CONNECTION_OK, "BOOTING", "second", false)
+	setInstallPhase(talosruntime.UnattendedInstallPhaseInstalled)
+	await(CONNECTION_OK, "BOOTING", "second", true)
+	setHostname := func(hostname string) {
+		t.Helper()
+		current, err := source.Get(ctx, config.Metadata())
+		if err != nil {
+			t.Fatal(err)
+		}
+		config = newConfig(hostname)
+		*config.Metadata() = *current.Metadata()
+		if err := source.Update(ctx, config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setHostname("wrong-node")
+	await(CONNECTION_OK, "BOOTING", "second", false)
+	setHostname("node")
+	await(CONNECTION_OK, "BOOTING", "second", true)
+	if err := source.Destroy(ctx, install.Metadata()); err != nil {
 		t.Fatal(err)
 	}
-	await(CONNECTION_OK, "unknown", "second", false)
-	volume = block.NewVolumeStatus(block.NamespaceName, constants.StatePartitionLabel)
-	volume.TypedSpec().Phase = block.VolumePhaseReady
-	if err := source.Create(ctx, volume); err != nil {
+	await(CONNECTION_OK, "BOOTING", "second", false)
+	install = talosruntime.NewUnattendedInstallStatus()
+	install.TypedSpec().Phase = talosruntime.UnattendedInstallPhaseInstalled
+	if err := source.Create(ctx, install); err != nil {
 		t.Fatal(err)
 	}
-	await(CONNECTION_OK, "RUNNING", "second", true)
+	await(CONNECTION_OK, "BOOTING", "second", true)
+	if err := source.Destroy(ctx, config.Metadata()); err != nil {
+		t.Fatal(err)
+	}
+	await(CONNECTION_OK, "BOOTING", "second", false)
+	config = newConfig("node")
+	if err := source.Create(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	await(CONNECTION_OK, "BOOTING", "second", true)
 
 	// A repeated event must not produce an update, but the next distinct event must.
 	phases <- "second"
@@ -261,13 +318,13 @@ func TestNodeWatcherReconnectsMachineStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current.(*talosruntime.MachineStatus).TypedSpec().Stage = talosruntime.MachineStageBooting
+	current.(*talosruntime.MachineStatus).TypedSpec().Stage = talosruntime.MachineStageRunning
 	if err := source.Update(ctx, current); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case got := <-updates:
-		if got.WatcherState != CONNECTION_OK || got.Stage != "BOOTING" || !got.Installed {
+		if got.WatcherState != CONNECTION_OK || got.Stage != "RUNNING" || !got.Installed {
 			t.Fatalf("unexpected unchanged status before stage update: %+v", got)
 		}
 	case <-ctx.Done():
@@ -276,7 +333,7 @@ func TestNodeWatcherReconnectsMachineStatus(t *testing.T) {
 	server.Stop()
 	await(CONNECTION_DISCONNECTED, "unknown", "", false)
 	startServer()
-	await(CONNECTION_OK, "BOOTING", "second", true)
+	await(CONNECTION_OK, "RUNNING", "second", true)
 
 	cancel()
 	select {

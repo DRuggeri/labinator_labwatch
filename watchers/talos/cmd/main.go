@@ -9,13 +9,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DRuggeri/labwatch/talosinitializer"
 	"github.com/DRuggeri/labwatch/watchers/talos"
 )
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	w, err := talos.NewTalosWatcher(context.Background(), "/home/boss/talos/scenarios/virtual-2/talosconfig", "virtual-2", log)
+	initializer, err := talosinitializer.NewTalosInitializer("/home/boss/talos/scenarios/configs.yaml", "/home/boss/talos/scenarios", "", log)
+	if err != nil {
+		panic(err)
+	}
+	names, err := initializer.GetTalosNodeNames("virtual-2")
+	if err != nil {
+		panic(err)
+	}
+	w, err := talos.NewTalosWatcher(context.Background(), "/home/boss/talos/scenarios/virtual-2/talosconfig", "virtual-2", names, log)
 	if err != nil {
 		panic(err)
 	}
