@@ -57,6 +57,9 @@ reliability-test:
   
   # Interval between reliability tests in seconds
   testInterval: 5
+
+  # Dedicated log file for reliability test runs (appended across runs)
+  logFile: "/home/boss/reliability.log"
   
   # Timeout values for each test step (in seconds)
   # These define how long to wait for each phase of lab initialization

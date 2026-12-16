@@ -389,6 +389,21 @@ func main() {
 		initializerMutex.Unlock()
 	})
 
+	mux.HandleFunc("/stoplab", func(w http.ResponseWriter, r *http.Request) {
+		// Already running a lab? Bail on it
+		initializerMutex.Lock()
+		if initializerCancel != nil {
+			initializerCancel()
+			if initializerDone != nil {
+				log.Debug("waiting for previous initializer to terminate")
+				<-initializerDone
+				log.Debug("previous initializer terminated")
+			}
+		}
+		initializerMutex.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
 	mux.HandleFunc("/system", func(w http.ResponseWriter, r *http.Request) {
 		action := strings.ToLower(r.URL.Query().Get("action"))
 		var args []string
@@ -592,7 +607,12 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 	tInfo := make(chan map[string]talos.NodeStatus)
 	/*
 		if lab != "" {
-			tWatcher, err := talos.NewTalosWatcher(ctx, cfg.TalosConfigFile, lab, log)
+			names, err := initializer.GetTalosNodeNames(lab)
+			if err != nil {
+				cancel()
+				return nil, err
+			}
+			tWatcher, err := talos.NewTalosWatcher(ctx, cfg.TalosConfigFile, lab, names, log)
 			if err != nil {
 				cancel()
 				return nil, err

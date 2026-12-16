@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +25,10 @@ type Config struct {
 	AbortSteps   []string       `yaml:"abortSteps"`   // steps that cause shutdown on failure/timeout
 	PreCommand   string         `yaml:"preCommand"`   // command to execute before each test
 	PostCommand  string         `yaml:"postCommand"`  // command to execute after each test
+	LogFile      string         `yaml:"logFile"`      // separate reliability test log
 }
+
+const defaultLogFile = "/home/boss/reliability.log"
 
 type StepTiming struct {
 	StepName  string    `json:"stepName"`
@@ -54,11 +59,15 @@ type ReliabilityTestStatus struct {
 
 type ReliabilityTestHandler struct {
 	log                          *slog.Logger
+	runLogMutex                  sync.Mutex
+	runLog                       *slog.Logger
+	runLogFile                   *os.File
 	config                       *Config
 	clients                      map[string]chan<- ReliabilityTestStatus
 	clientsMutex                 sync.Mutex
 	status                       ReliabilityTestStatus
 	statusMutex                  sync.RWMutex
+	labActionMutex               sync.Mutex
 	upgrader                     websocket.Upgrader
 	httpClient                   *http.Client
 	testCtx                      context.Context    // Overall test lifecycle context
@@ -72,6 +81,9 @@ type ReliabilityTestHandler struct {
 }
 
 func NewReliabilityTestHandler(config *Config, log *slog.Logger) (*ReliabilityTestHandler, error) {
+	if config.LogFile == "" {
+		config.LogFile = defaultLogFile
+	}
 	abortStepsMap := make(map[string]bool)
 	abortOnAnyFailure := false
 
@@ -110,6 +122,70 @@ func NewReliabilityTestHandler(config *Config, log *slog.Logger) (*ReliabilityTe
 	return handler, nil
 }
 
+// runLogWriter reports write errors to the application logger, since slog discards them.
+type runLogWriter struct {
+	file *os.File
+	log  *slog.Logger
+}
+
+func (w runLogWriter) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p)
+	if err != nil {
+		w.log.Error("failed to write reliability test log", "error", err)
+	}
+	return n, err
+}
+
+func (h *ReliabilityTestHandler) logRun(level slog.Level, message string, args ...any) {
+	h.runLogMutex.Lock()
+	defer h.runLogMutex.Unlock()
+	if h.runLog != nil {
+		h.runLog.Log(context.Background(), level, message, args...)
+	}
+}
+
+// writeRunTotals requires statusMutex to be held.
+func (h *ReliabilityTestHandler) writeRunTotals(final bool) {
+	h.runLogMutex.Lock()
+	defer h.runLogMutex.Unlock()
+	if h.runLogFile == nil {
+		return
+	}
+	w := runLogWriter{file: h.runLogFile, log: h.log}
+	total, successes := h.status.TotalTests, h.status.TotalSuccesses
+	failures := h.status.TotalFailures + h.status.TotalTimeouts
+	if !final {
+		if total > 0 {
+			fmt.Fprintf(w, "Running totals: %d tests completed | %d successes | %d failures | %.1f%% success rate\n",
+				total, successes, failures, float64(successes)/float64(total)*100)
+		}
+		return
+	}
+	fmt.Fprintf(w, "\n=== RELIABILITY TEST RESULTS ===\nTotal tests run: %d\n\nResults by step:\n", total)
+	results := make(map[string]int)
+	for step, count := range h.status.FailuresByStep {
+		results[step] += count
+	}
+	for step, count := range h.status.TimeoutsByStep {
+		results[step] += count
+	}
+	if successes > 0 {
+		results["done"] += successes
+	}
+	keys := make([]string, 0, len(results))
+	for step := range results {
+		keys = append(keys, step)
+	}
+	sort.Strings(keys)
+	for _, step := range keys {
+		fmt.Fprintf(w, "  %s: %d\n", step, results[step])
+	}
+	if total > 0 {
+		fmt.Fprintf(w, "\nFinal Results:\n  Successes: %d\n  Failures: %d\n  Success rate: %.2f%% (%d/%d)\n",
+			successes, failures, float64(successes)/float64(total)*100, successes, total)
+	}
+}
+
 // Watch continuously processes status updates from the provided channel
 // It always runs to avoid blocking the channel, but only acts on status when a test is running
 func (h *ReliabilityTestHandler) Watch(ctx context.Context, statusChan <-chan common.LabStatus) {
@@ -125,15 +201,19 @@ func (h *ReliabilityTestHandler) Watch(ctx context.Context, statusChan <-chan co
 				return
 			}
 
+			h.statusMutex.RLock()
+			testCtx, currentTestCtx := h.testCtx, h.currentTestCtx
+			h.statusMutex.RUnlock()
+
 			// Always consume from channel to prevent blocking, but only process if test is running
-			if h.testCtx == nil || h.testCtx.Err() != nil {
+			if testCtx == nil || testCtx.Err() != nil {
 				h.log.Debug("test not running, ignoring status update")
 				continue
 			}
 
-			// Only process status updates if a current test iteration context exists (we're ready to consume them)
-			if h.currentTestCtx == nil {
-				h.log.Debug("current test context not yet created, ignoring status update")
+			// Ignore updates before an iteration starts or after it completes.
+			if currentTestCtx == nil || currentTestCtx.Err() != nil {
+				h.log.Debug("current test iteration not active, ignoring status update")
 				continue
 			}
 
@@ -210,17 +290,31 @@ func (h *ReliabilityTestHandler) broadcastStatus() {
 }
 
 func (h *ReliabilityTestHandler) startTest(abortOnFailureOverride bool) error {
-	if h.testCtx != nil && h.testCtx.Err() == nil {
+	h.statusMutex.Lock()
+	if h.status.IsRunning {
+		h.statusMutex.Unlock()
 		return fmt.Errorf("reliability test is already running")
 	}
 
+	file, err := os.OpenFile(h.config.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		h.statusMutex.Unlock()
+		h.log.Error("failed to open reliability test log", "file", h.config.LogFile, "error", err)
+		return fmt.Errorf("failed to open reliability test log %q: %w", h.config.LogFile, err)
+	}
+	h.runLogMutex.Lock()
+	h.runLogFile = file
+	h.runLog = slog.New(slog.NewTextHandler(runLogWriter{file: file, log: h.log}, nil))
+	h.runLogMutex.Unlock()
+
 	h.currentTestAbortOnAnyFailure = abortOnFailureOverride
 	h.log.Info("starting reliability test", "abortOnAnyFailure", h.currentTestAbortOnAnyFailure)
+	h.logRun(slog.LevelInfo, "starting reliability test", "baseURL", h.config.BaseURL, "testInterval", h.config.TestInterval, "abortOnAnyFailure", h.currentTestAbortOnAnyFailure)
 
 	// Create new context for this test run
-	h.testCtx, h.testCancel = context.WithCancel(context.Background())
+	testCtx, testCancel := context.WithCancel(context.Background())
+	h.testCtx, h.testCancel = testCtx, testCancel
 
-	h.statusMutex.Lock()
 	h.status.IsRunning = true
 	h.statusMutex.Unlock()
 
@@ -229,6 +323,15 @@ func (h *ReliabilityTestHandler) startTest(abortOnFailureOverride bool) error {
 	go func() {
 		defer func() {
 			h.statusMutex.Lock()
+			h.writeRunTotals(true)
+			h.logRun(slog.LevelInfo, "reliability test completed")
+			h.runLogMutex.Lock()
+			if err := h.runLogFile.Close(); err != nil {
+				h.log.Error("failed to close reliability test log", "error", err)
+			}
+			h.runLogFile = nil
+			h.runLog = nil
+			h.runLogMutex.Unlock()
 			h.status.IsRunning = false
 			h.statusMutex.Unlock()
 
@@ -236,24 +339,36 @@ func (h *ReliabilityTestHandler) startTest(abortOnFailureOverride bool) error {
 			h.log.Info("reliability test stopped")
 		}()
 
+		h.logRun(slog.LevelInfo, "starting reliability test loop")
 		for {
 			select {
-			case <-h.testCtx.Done():
+			case <-testCtx.Done():
 				return
 			default:
 			}
 
-			err := h.runTest()
+			err := h.runTest(testCtx)
 			if err != nil {
 				h.log.Error("test iteration failed", "error", err)
+				h.logRun(slog.LevelError, "test iteration failed", "error", err)
 				// Wait a bit before retrying
-				time.Sleep(10 * time.Second)
+				select {
+				case <-testCtx.Done():
+					return
+				case <-time.After(10 * time.Second):
+				}
 				continue
 			}
 
 			// Wait between tests
+			if testCtx.Err() == nil {
+				h.statusMutex.RLock()
+				total := h.status.TotalTests
+				h.statusMutex.RUnlock()
+				h.logRun(slog.LevelInfo, "waiting before next test", "totalTests", total)
+			}
 			select {
-			case <-h.testCtx.Done():
+			case <-testCtx.Done():
 				return
 			case <-time.After(time.Duration(h.config.TestInterval) * time.Second):
 			}
@@ -263,37 +378,47 @@ func (h *ReliabilityTestHandler) startTest(abortOnFailureOverride bool) error {
 	return nil
 }
 
-func (h *ReliabilityTestHandler) runTest() error {
+func (h *ReliabilityTestHandler) runTest(testCtx context.Context) error {
 	h.statusMutex.Lock()
 	h.status.CurrentTestStart = time.Now()
 	h.status.CurrentStepTimings = make([]StepTiming, 0)
 	h.statusMutex.Unlock()
 
 	h.log.Info("starting new test iteration")
+	h.logRun(slog.LevelInfo, "starting new test iteration")
 
 	// Execute pre-command if configured
 	if h.config.PreCommand != "" {
-		if err := h.executeCommand(h.config.PreCommand, "pre-command"); err != nil {
+		if err := h.executeCommand(testCtx, h.config.PreCommand, "pre-command"); err != nil {
 			h.log.Error("pre-command failed", "error", err, "command", h.config.PreCommand)
+			h.logRun(slog.LevelError, "pre-command failed", "error", err, "command", h.config.PreCommand)
 		}
 	}
 
-	if err := h.startLab(); err != nil {
+	if testCtx.Err() != nil {
+		return nil
+	}
+
+	if err := h.startLab(testCtx); err != nil {
 		return fmt.Errorf("failed to start lab: %w", err)
 	}
 
-	h.currentTestCtx, h.currentTestCancel = context.WithCancel(h.testCtx)
+	h.statusMutex.Lock()
+	h.currentTestCtx, h.currentTestCancel = context.WithCancel(testCtx)
+	currentTestCtx := h.currentTestCtx
+	h.statusMutex.Unlock()
 
 	// Wait for test completion or overall test stop
 	select {
-	case <-h.testCtx.Done():
+	case <-testCtx.Done():
 		// Overall test run was stopped
 		return nil
-	case <-h.currentTestCtx.Done():
+	case <-currentTestCtx.Done():
 		// This individual test iteration completed (success or failure)
 		if h.config.PostCommand != "" {
-			if err := h.executeCommand(h.config.PostCommand, "post-command"); err != nil {
+			if err := h.executeCommand(testCtx, h.config.PostCommand, "post-command"); err != nil {
 				h.log.Error("post-command failed", "error", err, "command", h.config.PostCommand)
+				h.logRun(slog.LevelError, "post-command failed", "error", err, "command", h.config.PostCommand)
 			}
 		}
 		return nil
@@ -301,10 +426,10 @@ func (h *ReliabilityTestHandler) runTest() error {
 }
 
 // executeCommand executes a shell command with timeout
-func (h *ReliabilityTestHandler) executeCommand(command, commandType string) error {
+func (h *ReliabilityTestHandler) executeCommand(parent context.Context, command, commandType string) error {
 	h.log.Debug("executing command", "type", commandType, "command", command)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
@@ -326,7 +451,14 @@ func (h *ReliabilityTestHandler) executeCommand(command, commandType string) err
 	return nil
 }
 
-func (h *ReliabilityTestHandler) startLab() error {
+func (h *ReliabilityTestHandler) startLab(ctx context.Context) error {
+	h.labActionMutex.Lock()
+	defer h.labActionMutex.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	h.log.Debug("starting lab test")
 
 	url := fmt.Sprintf("%s/setlab?lab=virtual-2", h.config.BaseURL)
@@ -341,6 +473,27 @@ func (h *ReliabilityTestHandler) startLab() error {
 	}
 
 	h.log.Debug("lab start request sent successfully")
+	return nil
+}
+
+func (h *ReliabilityTestHandler) stop() error {
+	h.labActionMutex.Lock()
+	defer h.labActionMutex.Unlock()
+
+	h.log.Debug("stopping lab test")
+
+	url := fmt.Sprintf("%s/stoplab", h.config.BaseURL)
+	resp, err := h.httpClient.Get(url)
+	if err != nil {
+		return fmt.Errorf("failed to stop lab: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+	}
+
+	h.log.Debug("lab stop request sent successfully")
 	return nil
 }
 
@@ -367,6 +520,15 @@ func (h *ReliabilityTestHandler) processStatusUpdate(status common.LabStatus) {
 
 		// Start new step timing
 		lastStep := h.status.CurrentStep
+		stepStart := h.status.CurrentStepStart
+		if stepStart.IsZero() {
+			stepStart = h.status.CurrentTestStart
+		}
+		timeout := "none"
+		if seconds, ok := h.config.Timeouts[status.Initializer.CurrentStep]; ok {
+			timeout = fmt.Sprintf("%ds", seconds)
+		}
+		h.logRun(slog.LevelInfo, "step changed", "from", lastStep, "to", status.Initializer.CurrentStep, "elapsed", now.Sub(stepStart).Round(time.Millisecond), "timeout", timeout)
 		h.status.CurrentStep = status.Initializer.CurrentStep
 		h.status.CurrentStepStart = now
 		h.status.CurrentStepTimings = append(h.status.CurrentStepTimings, StepTiming{
@@ -391,6 +553,7 @@ func (h *ReliabilityTestHandler) processStatusUpdate(status common.LabStatus) {
 			return
 		}
 		h.log.Warn("test failed", "step", h.status.CurrentStep)
+		h.logRun(slog.LevelWarn, "test failed", "step", h.status.CurrentStep)
 		h.handleStepFailure(h.status.CurrentStep, false)
 		return
 	}
@@ -405,9 +568,12 @@ func (h *ReliabilityTestHandler) processStatusUpdate(status common.LabStatus) {
 		}
 
 		h.log.Info("test completed successfully")
+		h.logRun(slog.LevelInfo, "test completed successfully")
 		h.statusMutex.Lock()
 		h.status.TotalSuccesses++
 		h.status.TotalTests++
+		h.logRun(slog.LevelInfo, "test iteration succeeded", "duration", fmt.Sprintf("%.1fs", time.Since(h.status.CurrentTestStart).Seconds()))
+		h.writeRunTotals(false)
 
 		// End the final step timing
 		if len(h.status.CurrentStepTimings) > 0 {
@@ -446,6 +612,7 @@ func (h *ReliabilityTestHandler) setStepTimer(step string) {
 		<-ctx.Done()
 		if ctx.Err() == context.DeadlineExceeded {
 			h.log.Warn("step timed out", "step", step, "timeout", timeout)
+			h.logRun(slog.LevelWarn, "step timed out", "step", step, "timeout", timeout)
 			h.handleStepFailure(step, true)
 		}
 		// If context was cancelled (not timed out), do nothing
@@ -471,6 +638,8 @@ func (h *ReliabilityTestHandler) handleStepFailure(step string, timedOut bool) {
 		h.status.TotalFailures++
 		h.status.FailuresByStep[step]++
 	}
+	h.logRun(slog.LevelWarn, "test iteration failed", "duration", fmt.Sprintf("%.1fs", time.Since(h.status.CurrentTestStart).Seconds()))
+	h.writeRunTotals(false)
 
 	// Update current step timing
 	if len(h.status.CurrentStepTimings) > 0 {
@@ -491,6 +660,7 @@ func (h *ReliabilityTestHandler) handleStepFailure(step string, timedOut bool) {
 
 	if shouldAbort {
 		h.log.Warn("aborting test due to failure on critical step", "step", step, "timedOut", timedOut)
+		h.logRun(slog.LevelWarn, "aborting test due to failure on critical step", "step", step, "timedOut", timedOut)
 		h.stopTest()
 	} else {
 		h.markTestComplete()
@@ -519,14 +689,23 @@ func (h *ReliabilityTestHandler) markTestComplete() {
 }
 
 func (h *ReliabilityTestHandler) stopTest() error {
-	// Check if test is running
-	if h.testCtx == nil || h.testCtx.Err() != nil {
+	h.statusMutex.Lock()
+	testCtx, testCancel := h.testCtx, h.testCancel
+	if testCtx == nil || testCtx.Err() != nil {
+		h.statusMutex.Unlock()
 		return fmt.Errorf("reliability test is not running")
 	}
+	testCancel()
+	h.statusMutex.Unlock()
 
 	h.log.Info("stopping reliability test")
-	h.testCancel() // Cancel the test context
+	h.logRun(slog.LevelInfo, "stopping reliability test")
 	h.clearStepTimer()
+
+	if err := h.stop(); err != nil {
+		h.log.Error("failed to stop lab after stopping reliability test", "error", err)
+		return err
+	}
 
 	return nil
 }
