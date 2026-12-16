@@ -55,13 +55,33 @@ type NodeStatus struct {
 	Sequences       map[string]string
 	Error           error
 	Addresses       []string
-	Stage           string
+	Stage           TalosStage
 	Installed       bool
 	Ready           bool
 	UnmetConditions []string
 }
 
-func (s NodeStatus) clone() NodeStatus {
+type TalosStage string
+
+func StageFromString(stageString string) TalosStage {
+	switch stageString {
+	case "BOOTING":
+		return STAGE_BOOTING
+	case "REBOOTING":
+		return STAGE_REBOOTING
+	case "RUNNING":
+		return STAGE_RUNNING
+	default:
+		return STAGE_UNKNOWN
+	}
+}
+
+const STAGE_UNKNOWN TalosStage = "unknown"
+const STAGE_BOOTING TalosStage = "BOOTING"
+const STAGE_REBOOTING TalosStage = "REBOOTING"
+const STAGE_RUNNING TalosStage = "RUNNING"
+
+func (s NodeStatus) Clone() NodeStatus {
 	s.Phase = maps.Clone(s.Phase)
 	s.Tasks = maps.Clone(s.Tasks)
 	s.Services = maps.Clone(s.Services)
@@ -200,7 +220,7 @@ func (w *TalosWatcher) Watch(controlContext context.Context, resultChan chan<- m
 
 			cpy := make(map[string]NodeStatus, len(w.Status))
 			for node, status := range w.Status {
-				cpy[node] = status.clone()
+				cpy[node] = status.Clone()
 			}
 			select {
 			case resultChan <- cpy:
@@ -290,7 +310,8 @@ func applyMachineStatus(status *NodeStatus, machineStatus *talosruntime.MachineS
 		return
 	}
 	spec := machineStatus.TypedSpec()
-	status.Stage = machine.MachineStatusEvent_MachineStage(spec.Stage).String()
+	stageString := machine.MachineStatusEvent_MachineStage(spec.Stage).String()
+	status.Stage = StageFromString(stageString)
 	status.Ready = spec.Status.Ready
 	status.UnmetConditions = make([]string, 0, len(spec.Status.UnmetConditions))
 	for _, condition := range spec.Status.UnmetConditions {
@@ -314,8 +335,8 @@ func (w NodeWatcher) Watch(controlContext context.Context, resultChan chan<- Nod
 		if published && w.CurrentStatus.equal(lastPublished) {
 			return true
 		}
-		snapshot := w.CurrentStatus.clone()
-		publishedSnapshot := snapshot.clone()
+		snapshot := w.CurrentStatus.Clone()
+		publishedSnapshot := snapshot.Clone()
 		select {
 		case resultChan <- snapshot:
 			lastPublished = publishedSnapshot

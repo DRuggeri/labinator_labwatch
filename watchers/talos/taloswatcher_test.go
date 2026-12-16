@@ -191,12 +191,12 @@ func TestNodeWatcherReconnectsMachineStatus(t *testing.T) {
 		defer close(done)
 		watcher.Watch(ctx, updates)
 	}()
-	await := func(want ConnectionState, stage, phase string, installed bool) {
+	await := func(want ConnectionState, stage TalosStage, phase string, installed bool) {
 		t.Helper()
 		for {
 			select {
 			case got := <-updates:
-				if got.Stage == "RUNNING" && !installed && want == CONNECTION_OK && stage == "unknown" {
+				if got.Stage == STAGE_RUNNING && !installed && want == CONNECTION_OK && stage == "unknown" {
 					t.Fatalf("published RUNNING before STATE volume was determined: %+v", got)
 				}
 				if got.WatcherState == want && got.Stage == stage && got.Installed == installed && (phase == "" || got.Phase[phase] == "START") {
