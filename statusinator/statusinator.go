@@ -188,7 +188,7 @@ func (m *Statusinator) Watch(controlContext context.Context, status <-chan commo
 			}
 		case e, ok := <-events:
 			if ok {
-				m.log.Debug("received log event")
+				//m.log.Debug("received log event")
 				// Apply filters
 				for _, f := range m.filters {
 					if f.MatchString(e.Message) {

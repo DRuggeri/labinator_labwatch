@@ -443,7 +443,7 @@ INITLOOP:
 					log.Warn("hypervisor is down after reporting up", "ip", ip)
 					waitingHypervisors[endpoint] = hypervisorEndpointMap[endpoint]
 					initStatus.InitializedHypervisors--
-				} else if node, ok := nodeEndpointMap[endpoint]; !ok {
+				} else if node, ok := nodeEndpointMap[endpoint]; ok {
 					log.Warn("node is down after reporting up", "name", node.Name)
 				} else {
 					log.Error("discarding port down information because it is not a known hypervisor or node", "endpoint", endpoint)
