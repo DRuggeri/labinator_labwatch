@@ -3,6 +3,7 @@ package common
 
 import (
 	"maps"
+	"slices"
 
 	"github.com/DRuggeri/labwatch/powerman"
 	"github.com/DRuggeri/labwatch/switchman"
@@ -31,13 +32,25 @@ type LabStatus struct {
 func (ls *LabStatus) Clone() LabStatus {
 	clone := *ls
 
+	clone.Initializer = ls.Initializer.Clone()
+
 	clone.Kubernetes = kubernetes.KubeStatus{
 		Pods:  maps.Clone(ls.Kubernetes.Pods),
-		Nodes: maps.Clone(ls.Kubernetes.Nodes),
+		Nodes: make(map[string]kubernetes.NodeStatus, len(ls.Kubernetes.Nodes)),
+	}
+	for k, v := range ls.Kubernetes.Nodes {
+		v.Roles = slices.Clone(v.Roles)
+		clone.Kubernetes.Nodes[k] = v
+	}
+	if ls.Kubernetes.Nodes == nil {
+		clone.Kubernetes.Nodes = nil
 	}
 
 	if ls.Talos != nil {
-		clone.Talos = maps.Clone(ls.Talos)
+		clone.Talos = make(map[string]talos.NodeStatus, len(ls.Talos))
+		for k, v := range ls.Talos {
+			clone.Talos[k] = v.Clone()
+		}
 	}
 
 	if ls.Ports != nil {

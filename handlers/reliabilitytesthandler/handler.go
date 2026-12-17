@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -55,6 +56,28 @@ type ReliabilityTestStatus struct {
 	CurrentStepTimings []StepTiming `json:"currentStepTimings"`
 
 	Config *Config `json:"config"`
+}
+
+func (s *ReliabilityTestStatus) Clone() ReliabilityTestStatus {
+	// Create a deep copy of the status to avoid race conditions during JSON marshaling
+	status := ReliabilityTestStatus{
+		TotalTests:         s.TotalTests,
+		TotalSuccesses:     s.TotalSuccesses,
+		TotalFailures:      s.TotalFailures,
+		TotalTimeouts:      s.TotalTimeouts,
+		IsRunning:          s.IsRunning,
+		CurrentStep:        s.CurrentStep,
+		CurrentTestStart:   s.CurrentTestStart,
+		CurrentStepStart:   s.CurrentStepStart,
+		CurrentStepTimings: make([]StepTiming, len(s.CurrentStepTimings)),
+		FailuresByStep:     make(map[string]int),
+		TimeoutsByStep:     make(map[string]int),
+		Config:             s.Config,
+	}
+	copy(status.CurrentStepTimings, s.CurrentStepTimings)
+	maps.Copy(status.FailuresByStep, s.FailuresByStep)
+	maps.Copy(status.TimeoutsByStep, s.TimeoutsByStep)
+	return status
 }
 
 type ReliabilityTestHandler struct {
@@ -157,7 +180,7 @@ func (h *ReliabilityTestHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	// Handle non-WebSocket requests (return current status as JSON)
 	if r.Header.Get("Upgrade") == "" {
 		h.statusMutex.RLock()
-		status := h.status
+		status := h.status.Clone()
 		h.statusMutex.RUnlock()
 
 		b, _ := json.Marshal(status)
@@ -183,7 +206,7 @@ func (h *ReliabilityTestHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 
 	// Send current status immediately
 	h.statusMutex.RLock()
-	currentStatus := h.status
+	currentStatus := h.status.Clone()
 	h.statusMutex.RUnlock()
 
 	if err := conn.WriteJSON(currentStatus); err != nil {
@@ -322,28 +345,7 @@ func (h *ReliabilityTestHandler) removeClient(id string) {
 
 func (h *ReliabilityTestHandler) broadcastStatus() {
 	h.statusMutex.RLock()
-	// Create a deep copy of the status to avoid race conditions during JSON marshaling
-	status := ReliabilityTestStatus{
-		TotalTests:         h.status.TotalTests,
-		TotalSuccesses:     h.status.TotalSuccesses,
-		TotalFailures:      h.status.TotalFailures,
-		TotalTimeouts:      h.status.TotalTimeouts,
-		IsRunning:          h.status.IsRunning,
-		CurrentStep:        h.status.CurrentStep,
-		CurrentTestStart:   h.status.CurrentTestStart,
-		CurrentStepStart:   h.status.CurrentStepStart,
-		CurrentStepTimings: make([]StepTiming, len(h.status.CurrentStepTimings)),
-		FailuresByStep:     make(map[string]int),
-		TimeoutsByStep:     make(map[string]int),
-		Config:             h.status.Config,
-	}
-	copy(status.CurrentStepTimings, h.status.CurrentStepTimings)
-	for k, v := range h.status.FailuresByStep {
-		status.FailuresByStep[k] = v
-	}
-	for k, v := range h.status.TimeoutsByStep {
-		status.TimeoutsByStep[k] = v
-	}
+	statusCopy := h.status.Clone()
 	h.statusMutex.RUnlock()
 
 	h.clientsMutex.Lock()
@@ -360,7 +362,7 @@ func (h *ReliabilityTestHandler) broadcastStatus() {
 		// Broadcast without holding the lock
 		for id, ch := range clientsCopy {
 			select {
-			case ch <- status:
+			case ch <- statusCopy:
 				// Successfully sent
 			default:
 				// Channel full, skip this client to avoid blocking
@@ -398,7 +400,7 @@ func (h *ReliabilityTestHandler) startTest(abortOnFailureOverride bool) error {
 	testCtx, testCancel := context.WithCancel(context.Background())
 	h.testCtx, h.testCancel = testCtx, testCancel
 
-	h.status.IsRunning = true
+	h.status = ReliabilityTestStatus{IsRunning: true}
 	h.statusMutex.Unlock()
 
 	h.broadcastStatus()

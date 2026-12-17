@@ -188,7 +188,14 @@ func (i *TalosInitializer) updateStep(s *InitializerStatus, step string, log *sl
 	i.sendStatusUpdate(*s)
 }
 
+// Clone returns a copy that does not share the TimeSpent map
+func (s InitializerStatus) Clone() InitializerStatus {
+	s.TimeSpent = maps.Clone(s.TimeSpent)
+	return s
+}
+
 func (i *TalosInitializer) sendStatusUpdate(s InitializerStatus) {
+	s = s.Clone()
 	select {
 	case i.statusChan <- s:
 	default:
