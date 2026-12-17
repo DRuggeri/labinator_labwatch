@@ -98,6 +98,16 @@
             font-weight: bold;
             margin-right: 15px;
         }
+        .cancel {
+            position: fixed;
+            bottom: 0px;
+            left: 0px;
+            padding: 15px;
+            font-size: 2em;
+            color: #ffffff;
+            font-family: Source Sans Pro, Helvetica, sans-serif;
+            z-index: 100;
+        }
     </style>
 </head>
 <body>
@@ -165,6 +175,7 @@
             </tbody>
         </table>
     </div>
+    <div id="cancel" class="cancel" onclick="cancel()">🛑 Cancel</div>
 
     <script>
         let socket;
@@ -475,6 +486,21 @@
             .catch(error => {
                 console.error('Error toggling run:', error);
             });
+        }
+
+        function cancel() {            
+            fetch('/reliabilitytest?action=stop', {
+                method: 'POST'
+            })
+            .then(response => {
+                if (!response.ok) {
+                    console.error('Failed to', action, 'run:', response.statusText);
+                }
+            })
+            .catch(error => {
+                console.error('Error toggling run:', error);
+            });
+            window.location.replace('http://boss.local:8080/');
         }
 
         // Initial connection

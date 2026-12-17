@@ -29,3 +29,8 @@ async function navigateBottomWindow(url) {
     const target = encodeURIComponent(url)
     await backgroundSend(`http://boss.local:8080/navigate?url=${target}`)
 }
+
+async function sendThenNavigate(link, target) {
+    const ok = await backgroundSend(link)
+    if (ok) window.location.replace(target)
+}
