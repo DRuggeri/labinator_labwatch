@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"slices"
+	"sync"
 	"time"
 
 	"k8s.io/client-go/informers"  // Used to create shared informers
@@ -79,6 +81,7 @@ func NewKubeWatcher(configPath string, namespace string, log *slog.Logger) (*Kub
 func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- KubeStatus) {
 	w.log.Info("watching for pod and node changes", "namespace", w.namespace)
 	connected := false
+	statusMux := sync.Mutex{}
 	go func() {
 		for {
 			select {
@@ -128,13 +131,20 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 
 			factory := informers.NewSharedInformerFactoryWithOptions(w.clientSet, resyncDuration, opts...)
 
+			// Call with statusMux held so snapshots are sent in update order.
 			sendStatus := func() {
-				// Create a deep copy to avoid concurrent map access
 				statusCopy := KubeStatus{
 					Pods:  maps.Clone(kubeStatus.Pods),
 					Nodes: maps.Clone(kubeStatus.Nodes),
 				}
-				kubeChan <- statusCopy
+				for name, node := range statusCopy.Nodes {
+					node.Roles = slices.Clone(node.Roles)
+					statusCopy.Nodes[name] = node
+				}
+				select {
+				case kubeChan <- statusCopy:
+				case <-controlContext.Done():
+				}
 			}
 
 			// Pod informer
@@ -148,6 +158,8 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 					}
 					p := podToStatus(pod)
 					w.log.Debug("pod added", "name", p.PodName, "node", p.Node, "status", p.Status)
+					statusMux.Lock()
+					defer statusMux.Unlock()
 					kubeStatus.Pods[p.PodName] = p
 					sendStatus()
 				},
@@ -158,6 +170,8 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 						return
 					}
 					p := podToStatus(pod)
+					statusMux.Lock()
+					defer statusMux.Unlock()
 					if o, ok := kubeStatus.Pods[p.PodName]; !ok || o.Status != p.Status || o.Node != p.Node {
 						w.log.Debug("pod updated", "name", p.PodName, "node", p.Node, "status", p.Status)
 						kubeStatus.Pods[p.PodName] = p
@@ -172,6 +186,8 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 					}
 					p := podToStatus(pod)
 					w.log.Debug("pod deleted", "name", p.PodName, "node", p.Node, "status", p.Status)
+					statusMux.Lock()
+					defer statusMux.Unlock()
 					delete(kubeStatus.Pods, p.PodName)
 					sendStatus()
 				},
@@ -188,6 +204,8 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 					}
 					n := nodeToStatus(node)
 					w.log.Debug("node added", "name", n.NodeName, "status", n.Status, "ready", n.Ready)
+					statusMux.Lock()
+					defer statusMux.Unlock()
 					kubeStatus.Nodes[n.NodeName] = n
 					sendStatus()
 				},
@@ -198,6 +216,8 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 						return
 					}
 					n := nodeToStatus(node)
+					statusMux.Lock()
+					defer statusMux.Unlock()
 					if o, ok := kubeStatus.Nodes[n.NodeName]; !ok || o.Status != n.Status || o.Ready != n.Ready {
 						w.log.Debug("node updated", "name", n.NodeName, "status", n.Status, "ready", n.Ready)
 						kubeStatus.Nodes[n.NodeName] = n
@@ -212,6 +232,8 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 					}
 					n := nodeToStatus(node)
 					w.log.Debug("node deleted", "name", n.NodeName, "status", n.Status, "ready", n.Ready)
+					statusMux.Lock()
+					defer statusMux.Unlock()
 					delete(kubeStatus.Nodes, n.NodeName)
 					sendStatus()
 				},
