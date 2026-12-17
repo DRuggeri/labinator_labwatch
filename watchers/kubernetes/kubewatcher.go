@@ -153,7 +153,7 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 				AddFunc: func(obj interface{}) {
 					pod, ok := obj.(*corev1.Pod)
 					if !ok {
-						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T"))
+						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T", obj))
 						return
 					}
 					p := podToStatus(pod)
@@ -166,7 +166,7 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 				UpdateFunc: func(oldObj, newObj interface{}) {
 					pod, ok := newObj.(*corev1.Pod)
 					if !ok {
-						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T"))
+						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T", newObj))
 						return
 					}
 					p := podToStatus(pod)
@@ -181,7 +181,7 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 				DeleteFunc: func(obj interface{}) {
 					pod, ok := obj.(*corev1.Pod)
 					if !ok {
-						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T"))
+						w.log.Warn("failed to coerce interface to Pod", "type", fmt.Sprintf("%T", obj))
 						return
 					}
 					p := podToStatus(pod)
@@ -199,7 +199,7 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 				AddFunc: func(obj interface{}) {
 					node, ok := obj.(*corev1.Node)
 					if !ok {
-						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T"))
+						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T", obj))
 						return
 					}
 					n := nodeToStatus(node)
@@ -212,7 +212,7 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 				UpdateFunc: func(oldObj, newObj interface{}) {
 					node, ok := newObj.(*corev1.Node)
 					if !ok {
-						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T"))
+						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T", newObj))
 						return
 					}
 					n := nodeToStatus(node)
@@ -227,7 +227,7 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 				DeleteFunc: func(obj interface{}) {
 					node, ok := obj.(*corev1.Node)
 					if !ok {
-						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T"))
+						w.log.Warn("failed to coerce interface to Node", "type", fmt.Sprintf("%T", obj))
 						return
 					}
 					n := nodeToStatus(node)

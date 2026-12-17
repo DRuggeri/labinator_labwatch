@@ -101,9 +101,16 @@ func (f fileDumper) dumpFromFile(w http.ResponseWriter, r *http.Request) {
 	<-r.Context().Done()
 }
 func TestFromLogFile(t *testing.T) {
+	const logPath = "/root/lablog"
+	if _, err := os.Stat(logPath); os.IsNotExist(err) {
+		t.Skipf("log fixture %s does not exist", logPath)
+	} else if err != nil {
+		t.Fatalf("check log fixture %s: %v", logPath, err)
+	}
+
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	d := &fileDumper{log: log.With("operation", "fileDumper"), path: "/root/lablog"}
+	d := &fileDumper{log: log.With("operation", "fileDumper"), path: logPath}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/loki/api/v1/tail", d.dumpFromFile)
 	go http.ListenAndServeTLS("127.0.0.1:8181", "/etc/ssl/certs/loki.pem", "/etc/ssl/private/loki.key", mux)
