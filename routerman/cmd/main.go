@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	"time"
 
 	"github.com/DRuggeri/labwatch/routerman"
 )
@@ -16,7 +15,12 @@ func main() {
 	logger.Info("Exercising routerman package")
 
 	// Create the router manager
-	rm, err := routerman.NewRouterManager("https://192.168.122.1", "root", "wally", logger)
+	cfg := routerman.Config{
+		BaseURL:  "https://192.168.122.1",
+		Username: "root",
+		Password: "wally",
+	}
+	rm, err := routerman.NewRouterManager(cfg, logger)
 	if err != nil {
 		logger.Error("Failed to create router manager", "error", err)
 		os.Exit(1)
@@ -36,6 +40,7 @@ func main() {
 				"ssid", network.SSID,
 				"signal", network.Signal,
 				"secured", network.Secured,
+				"security", network.Security,
 			)
 		}
 	}
@@ -43,7 +48,7 @@ func main() {
 	// Test connection to a network (commented out for safety)
 	/*
 		logger.Info("Testing WiFi connection...")
-		result, err := rm.ConnectToWifiNetwork(ctx, "MyNetwork", "MyPassword")
+		result, err := rm.ConnectToWifiNetwork(ctx, "MyNetwork", "foobar")
 		if err != nil {
 			logger.Error("Failed to connect to WiFi", "error", err)
 		} else {
@@ -56,7 +61,4 @@ func main() {
 	*/
 
 	logger.Info("Test completed - router manager functions tested successfully")
-
-	// Keep the program running for a bit to observe any additional logs
-	time.Sleep(5 * time.Second)
 }

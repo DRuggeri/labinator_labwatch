@@ -451,7 +451,12 @@
 				<section id="system" data-name="System">
 					<a onclick="sendThenSlide('/system?action=restart', 'chaos');">Restart the Lab</a><br />
 					<a onclick="sendThenSlide('/system?action=shutdown', 'chaos');">Shut Down the Lab</a><br />
-					<!--<a href="wifi-setup.html">Wi-Fi Setup</a><br />-->
+					<a href="#/system-other">Other Stuff</a><br />
+				</section>
+
+				<section id="system-other">
+					<a onclick="navigateBottomWindow('http://boss.local:8080/wifi-setup.html')">Wi-Fi Setup</a><br />
+					<a href="reliabilitytest.html">Reliability Testing</a><br />
 				</section>
 			</div>
 		</div>

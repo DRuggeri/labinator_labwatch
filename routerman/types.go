@@ -1,5 +1,7 @@
 package routerman
 
+import "slices"
+
 // ConnectResult represents the result of a WiFi connection attempt
 type ConnectResult struct {
 	Success bool   `json:"success"`
@@ -71,4 +73,89 @@ type EncryptionInfo struct {
 	WPA            []int    `json:"wpa,omitempty"`
 	Authentication []string `json:"authentication,omitempty"`
 	Ciphers        []string `json:"ciphers,omitempty"`
+}
+type UCISecurityConfig struct {
+	Encryption string `json:"encryption"`
+	IEEE80211W string `json:"ieee80211w"` // "0" (disabled), "1" (optional), "2" (required), or "" (default)
+}
+
+func (e EncryptionInfo) ToUCIConfig() UCISecurityConfig {
+	if !e.Enabled {
+		return UCISecurityConfig{Encryption: "none"}
+	}
+
+	hasAuth := func(target string) bool {
+		return slices.Contains(e.Authentication, target)
+	}
+	hasWPA := func(ver int) bool {
+		return slices.Contains(e.WPA, ver)
+	}
+
+	if hasAuth("owe") {
+		return UCISecurityConfig{
+			Encryption: "owe",
+			IEEE80211W: "2",
+		}
+	}
+
+	var base string
+	var mfp string
+
+	switch {
+	case hasAuth("sae") && hasAuth("psk"):
+		// Transition-mode AP: connect via psk2 with optional MFP for reliable STA association
+		base = "psk2"
+		mfp = "1"
+
+	case hasAuth("sae"):
+		return UCISecurityConfig{
+			Encryption: "sae",
+			IEEE80211W: "2",
+		}
+
+	case hasAuth("psk"):
+		if hasWPA(1) && hasWPA(2) {
+			base = "psk-mixed"
+		} else if hasWPA(2) {
+			base = "psk2"
+		} else if hasWPA(1) {
+			base = "psk"
+		}
+
+	case hasAuth("802.1x") || hasAuth("eap"):
+		if hasWPA(2) && hasWPA(3) {
+			base = "wpa2"
+			mfp = "1"
+		} else if hasWPA(3) {
+			return UCISecurityConfig{
+				Encryption: "wpa3",
+				IEEE80211W: "2",
+			}
+		} else if hasWPA(1) && hasWPA(2) {
+			base = "wpa-mixed"
+		} else if hasWPA(2) {
+			base = "wpa2"
+		} else if hasWPA(1) {
+			base = "wpa"
+		}
+
+	default:
+		return UCISecurityConfig{Encryption: "wep+open"}
+	}
+
+	// Append cipher overrides for WPA/WPA2 modes
+	hasTKIP := slices.Contains(e.Ciphers, "tkip")
+	hasCCMP := slices.Contains(e.Ciphers, "ccmp")
+
+	switch {
+	case hasTKIP && hasCCMP:
+		base += "+tkip+ccmp"
+	case hasTKIP:
+		base += "+tkip"
+	}
+
+	return UCISecurityConfig{
+		Encryption: base,
+		IEEE80211W: mfp,
+	}
 }

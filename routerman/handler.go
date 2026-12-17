@@ -49,8 +49,8 @@ func (rm *RouterManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "status" && r.Method == http.MethodGet:
 		status := map[string]interface{}{
 			"success":     true,
-			"base_url":    rm.baseURL,
-			"username":    rm.username,
+			"base_url":    rm.config.BaseURL,
+			"username":    rm.config.Username,
 			"connected":   rm.sessionID != "",
 			"session_id":  rm.sessionID,
 			"cache_count": len(rm.networkCache),

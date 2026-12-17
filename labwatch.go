@@ -68,9 +68,7 @@ type LabwatchConfig struct {
 	SwitchBaseURL       string                         `yaml:"switch-base-url"`
 	SwitchUsername      string                         `yaml:"switch-username"`
 	SwitchPassword      string                         `yaml:"switch-password"`
-	RouterBaseURL       string                         `yaml:"router-base-url"`
-	RouterUsername      string                         `yaml:"router-username"`
-	RouterPassword      string                         `yaml:"router-password"`
+	RouterConfig        routerman.Config               `yaml:"router-config"`
 	RouterMetricsURL    string                         `yaml:"router-metrics-url"`
 	NetbootFolder       string                         `yaml:"netboot-folder"`
 	NetbootLink         string                         `yaml:"netboot-link"`
@@ -104,15 +102,19 @@ func main() {
 	log.Info("starting up labwatch", "version", Version)
 
 	cfg := LabwatchConfig{
-		LokiAddress:         "boss.local:3100",
-		LokiQuery:           `{ host_name =~ ".+" } | json`,
-		LogPath:             "/var/log/tmplog/otelcol.jsonl",
-		LogTrace:            false,
-		PowerManagerPort:    "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0",
-		StatusinatorPort:    "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_98:3D:AE:E9:29:08-if00",
-		RouterBaseURL:       "https://192.168.122.1/",
-		RouterUsername:      "root",
-		RouterPassword:      "wally",
+		LokiAddress:      "boss.local:3100",
+		LokiQuery:        `{ host_name =~ ".+" } | json`,
+		LogPath:          "/var/log/tmplog/otelcol.jsonl",
+		LogTrace:         false,
+		PowerManagerPort: "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0",
+		StatusinatorPort: "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_98:3D:AE:E9:29:08-if00",
+		RouterConfig: routerman.Config{
+			BaseURL:       "https://192.168.122.1/",
+			Username:      "root",
+			Password:      "wally",
+			WifiDevice:    "radio0",
+			WifiInterface: "wifi0",
+		},
 		RouterMetricsURL:    "http://192.168.122.1:9100/metrics",
 		SwitchBaseURL:       "http://192.168.122.2",
 		SwitchUsername:      "admin",
@@ -172,7 +174,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	rMan, err := routerman.NewRouterManager(cfg.RouterBaseURL, cfg.RouterUsername, cfg.RouterPassword, log)
+	rMan, err := routerman.NewRouterManager(cfg.RouterConfig, log)
 	if err != nil {
 		log.Error("failed to create the router manager", "error", err.Error())
 		os.Exit(1)
