@@ -54,8 +54,6 @@ type ReliabilityTestStatus struct {
 	CurrentTestStart   time.Time    `json:"currentTestStart"`
 	CurrentStepStart   time.Time    `json:"currentStepStart"`
 	CurrentStepTimings []StepTiming `json:"currentStepTimings"`
-
-	Config *Config `json:"config"`
 }
 
 func (s *ReliabilityTestStatus) Clone() ReliabilityTestStatus {
@@ -72,12 +70,19 @@ func (s *ReliabilityTestStatus) Clone() ReliabilityTestStatus {
 		CurrentStepTimings: make([]StepTiming, len(s.CurrentStepTimings)),
 		FailuresByStep:     make(map[string]int),
 		TimeoutsByStep:     make(map[string]int),
-		Config:             s.Config,
 	}
 	copy(status.CurrentStepTimings, s.CurrentStepTimings)
 	maps.Copy(status.FailuresByStep, s.FailuresByStep)
 	maps.Copy(status.TimeoutsByStep, s.TimeoutsByStep)
 	return status
+}
+
+func NewReliabilityTestStatus() ReliabilityTestStatus {
+	return ReliabilityTestStatus{
+		FailuresByStep:     make(map[string]int),
+		TimeoutsByStep:     make(map[string]int),
+		CurrentStepTimings: []StepTiming{},
+	}
 }
 
 type ReliabilityTestHandler struct {
@@ -134,12 +139,7 @@ func NewReliabilityTestHandler(config *Config, log *slog.Logger) (*ReliabilityTe
 			WriteBufferSize: 1024,
 			CheckOrigin:     func(r *http.Request) bool { return true },
 		},
-		status: ReliabilityTestStatus{
-			FailuresByStep:     make(map[string]int),
-			TimeoutsByStep:     make(map[string]int),
-			CurrentStepTimings: make([]StepTiming, 0),
-			Config:             config,
-		},
+		status: NewReliabilityTestStatus(),
 	}
 
 	return handler, nil
@@ -400,7 +400,8 @@ func (h *ReliabilityTestHandler) startTest(abortOnFailureOverride bool) error {
 	testCtx, testCancel := context.WithCancel(context.Background())
 	h.testCtx, h.testCancel = testCtx, testCancel
 
-	h.status = ReliabilityTestStatus{IsRunning: true}
+	h.status = NewReliabilityTestStatus()
+	h.status.IsRunning = true
 	h.statusMutex.Unlock()
 
 	h.broadcastStatus()
