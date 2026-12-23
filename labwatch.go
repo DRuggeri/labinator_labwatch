@@ -655,13 +655,15 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 	portInfo := make(chan port.PortStatus)
 	go portWatcher.Watch(ctx, portInfo)
 
-	kubeWatcher, err := kubernetes.NewKubeWatcher("", cfg.PodWatchNamespace, log)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
 	kubeInfo := make(chan kubernetes.KubeStatus)
-	go kubeWatcher.Watch(ctx, kubeInfo)
+	if lab != "" {
+		kubeWatcher, err := kubernetes.NewKubeWatcher("", cfg.PodWatchNamespace, log)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		go kubeWatcher.Watch(ctx, kubeInfo)
+	}
 
 	log = log.With("operation", "watchloop")
 

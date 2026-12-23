@@ -54,14 +54,15 @@ func NewScalerHandler(configPath string, namespace string, log *slog.Logger) (*S
 		log:        log.With("operation", "scalerhandler"),
 	}
 
-	// Initial client setup
+	// Initial client setup - allow failures on constructor since first boot
+	// will have an empty or invalid kubeconfig file
 	clientSet, modTime, err := h.buildClientSet()
 	if err != nil {
-		return nil, err
+		log.Warn("failed to build initial kubernetes client", "error", err)
+	} else {
+		h.clientSet = clientSet
+		h.lastConfigTime = modTime
 	}
-
-	h.clientSet = clientSet
-	h.lastConfigTime = modTime
 
 	return h, nil
 }
@@ -97,15 +98,23 @@ func (h *ScalerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if config file has changed and reload if necessary
+	reload := false
 	if fileInfo, err := os.Stat(h.configPath); err == nil {
 		if fileInfo.ModTime().After(h.lastConfigTime) {
-			h.log.Debug("kubernetes config file changed, reloading client")
-			if newClientSet, newModTime, err := h.buildClientSet(); err == nil {
-				h.clientSet = newClientSet
-				h.lastConfigTime = newModTime
-			} else {
-				h.log.Error("failed to reload kubernetes client", "error", err)
-			}
+			reload = true
+		}
+	}
+	if h.clientSet == nil {
+		reload = true
+	}
+	if reload {
+		h.log.Debug("reloading client")
+		if newClientSet, newModTime, err := h.buildClientSet(); err == nil {
+			h.clientSet = newClientSet
+			h.lastConfigTime = newModTime
+		} else {
+			h.log.Error("failed to reload kubernetes client", "error", err)
+			return
 		}
 	}
 
