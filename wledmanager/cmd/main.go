@@ -13,7 +13,7 @@ import (
 	"github.com/DRuggeri/labwatch/wledmanager"
 )
 
-const defaultPort = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A5069RR4-if00-port0"
+const defaultPort = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
 
 type manager interface {
 	Get() (string, error)
@@ -157,7 +157,7 @@ func run(args []string, out io.Writer, open func(string, uint) (manager, error))
 func validateResponse(response string) error {
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(response), &object); err != nil {
-		return fmt.Errorf("decode WLED response: %w", err)
+		return fmt.Errorf("decode WLED response: %w, response: %s", err, string(response))
 	}
 	if object == nil {
 		return errors.New("WLED response is not an object")

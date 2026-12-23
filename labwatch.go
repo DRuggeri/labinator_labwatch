@@ -188,7 +188,7 @@ func main() {
 
 	statinator, err := statusinator.NewStatusinator(cfg.StatusinatorPort, cfg.StatusLogFilters, log)
 	if err != nil {
-		log.Error("failed to create the power manager", "error", err.Error())
+		log.Error("failed to create the statusinator", "error", err.Error())
 		os.Exit(1)
 	}
 
