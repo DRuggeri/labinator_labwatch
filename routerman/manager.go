@@ -279,7 +279,16 @@ func (m *RouterManager) makeRPCCall(ctx context.Context, endpoint, method string
 	}
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP request failed with status %d: %s", resp.StatusCode, string(responseBody))
+		if resp.StatusCode == 403 {
+			if err := m.authenticate(ctx); err != nil {
+				return nil, fmt.Errorf("HTTP request failed with 403 and reauthentication failed")
+			}
+			// retry it after re-auth - fingers crossed
+			m.log.Info("reauthenticated expired session, retrying request")
+			return m.makeRPCCall(ctx, endpoint, method, params, useAuth, timeout)
+		} else {
+			return nil, fmt.Errorf("HTTP request failed with status %d: %s", resp.StatusCode, string(responseBody))
+		}
 	}
 
 	// Parse JSON-RPC response
