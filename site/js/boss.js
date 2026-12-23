@@ -25,7 +25,7 @@ function gotoSlide(target) {
     }
 }
 
-async function navigateBottomWindow(url) {
+async function navigateRightWindow(url) {
     const target = encodeURIComponent(url)
     await backgroundSend(`http://boss.local:8080/navigate?url=${target}`)
 }
