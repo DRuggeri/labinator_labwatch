@@ -66,14 +66,15 @@ func NewKubeWatcher(configPath string, namespace string, log *slog.Logger) (*Kub
 		log:        log.With("operation", "kubewatcher"),
 	}
 
-	// Initial client setup
+	// Initial client setup - allow failures on constructor since first boot
+	// will have an empty or invalid kubeconfig file
 	clientSet, modTime, err := w.buildClientSet()
 	if err != nil {
-		return nil, err
+		log.Warn("failed to build initial kubernetes client", "error", err)
+	} else {
+		w.clientSet = clientSet
+		w.lastConfigTime = modTime
 	}
-
-	w.clientSet = clientSet
-	w.lastConfigTime = modTime
 
 	return w, nil
 }
@@ -92,15 +93,25 @@ func (w *KubeWatcher) Watch(controlContext context.Context, kubeChan chan<- Kube
 			}
 
 			// Check if config file has changed and reload if necessary
+			reload := false
 			if fileInfo, err := os.Stat(w.configPath); err == nil {
 				if fileInfo.ModTime().After(w.lastConfigTime) {
-					w.log.Debug("kubernetes config file changed, reloading client")
-					if newClientSet, newModTime, err := w.buildClientSet(); err == nil {
-						w.clientSet = newClientSet
-						w.lastConfigTime = newModTime
-					} else {
-						w.log.Error("failed to reload kubernetes client", "error", err)
-					}
+					reload = true
+				}
+			}
+			if w.clientSet == nil {
+				reload = true
+			}
+			if reload {
+				w.log.Debug("reloading client")
+				if newClientSet, newModTime, err := w.buildClientSet(); err == nil {
+					w.clientSet = newClientSet
+					w.lastConfigTime = newModTime
+				} else {
+					// It will take a while for the lab to start, so back off a little
+					w.log.Debug("failed to reload kubernetes client", "error", err)
+					time.Sleep(time.Second)
+					continue
 				}
 			}
 

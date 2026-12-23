@@ -109,7 +109,7 @@ func main() {
 		PowerManagerPort: "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0",
 		StatusinatorPort: "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_98:3D:AE:E9:29:08-if00",
 		RouterConfig: routerman.Config{
-			BaseURL:       "https://192.168.122.1/",
+			BaseURL:       "https://192.168.122.1",
 			Username:      "root",
 			Password:      "wally",
 			WifiDevice:    "radio0",
@@ -446,7 +446,7 @@ func main() {
 
 	browserHandler, _ := browserhandler.NewBrowserHandler(log)
 	mux.HandleFunc("/navigate", func(w http.ResponseWriter, r *http.Request) {
-		wMan.Kill(wm.WMScreenBottom)
+		wMan.Kill(wm.WMScreenRight)
 		browserHandler.ServeHTTP(w, r)
 	})
 
@@ -464,7 +464,7 @@ func main() {
 		case "apache":
 			cmd = exec.Command("lxterminal", "--command", `tail -F /var/log/apache2/other_vhosts_access.log`)
 		case "tcpdump":
-			cmd = exec.Command("lxterminal", "--command", `sudo tcpdump -n`)
+			cmd = exec.Command("lxterminal", "--command", `sudo /usr/bin/tcpdump -n`)
 		case "loki":
 			cmd = exec.Command("lxterminal", "--command", `bash -c 'LOKI_ADDR=https://boss.local:3100 logcli-linux-amd64 query --output=jsonl -f "{ host_name =~ \".+\" } | json "'`)
 		case "vnc":
@@ -481,7 +481,10 @@ func main() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		wMan.StartWindow(mainCtx, cmd, wm.WMScreenBottom)
+		if err := wMan.StartWindow(r.Context(), cmd, wm.WMScreenRight); err != nil {
+			log.Error("failed to launch window", "command", command, "error", err)
+			http.Error(w, "failed to launch window", http.StatusInternalServerError)
+		}
 	})
 
 	mux.Handle("/loadstats", loadWatcher)
@@ -656,14 +659,12 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 	go portWatcher.Watch(ctx, portInfo)
 
 	kubeInfo := make(chan kubernetes.KubeStatus)
-	if lab != "" {
-		kubeWatcher, err := kubernetes.NewKubeWatcher("", cfg.PodWatchNamespace, log)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		go kubeWatcher.Watch(ctx, kubeInfo)
+	kubeWatcher, err := kubernetes.NewKubeWatcher("", cfg.PodWatchNamespace, log)
+	if err != nil {
+		cancel()
+		return nil, err
 	}
+	go kubeWatcher.Watch(ctx, kubeInfo)
 
 	log = log.With("operation", "watchloop")
 
