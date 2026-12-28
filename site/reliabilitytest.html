@@ -109,6 +109,7 @@
             z-index: 100;
         }
     </style>
+    <script src="js/boss.js"></script>
 </head>
 <body>
     <h1>
@@ -450,6 +451,9 @@
 
         function toggleTest() {
             const action = isTestRunning ? 'stop' : 'start';
+            if (!isTestRunning && action === 'start') {
+                navigateRightWindow('http://boss.local:8080/loadstatus.html');
+            }
             
             fetch(`/reliabilitytest?action=${action}`, {
                 method: 'POST'
@@ -466,6 +470,10 @@
 
         function toggleRun() {
             const action = isTestRunning ? 'stop' : 'start';
+            if (!isTestRunning && action === 'start') {
+                navigateRightWindow('http://boss.local:8080/loadstatus.html');
+            }
+
             let url = `/reliabilitytest?action=${action}`;
             
             if (action === 'start') {
