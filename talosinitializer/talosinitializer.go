@@ -62,6 +62,7 @@ type NodeConfig struct {
 	IP          string         `yaml:"ip"`
 	MAC         string         `yaml:"mac"`
 	Name        string         `yaml:"name"`
+	NodeName    string         `yaml:"nodename"`
 	Role        string         `yaml:"role"`
 	Type        string         `yaml:"type"`
 	InstallDisk string         `yaml:"installdisk"`
@@ -70,8 +71,9 @@ type NodeConfig struct {
 }
 
 type HypervisorInfo struct {
-	IP  string `yaml:"ip"`
-	MAC string `yaml:"mac"`
+	Name string `yaml:"name"`
+	IP   string `yaml:"ip"`
+	MAC  string `yaml:"mac"`
 }
 
 func NewTalosInitializer(scenarioConfigFile string, scenariosBaseDir string, k8sContext string, log *slog.Logger) (*TalosInitializer, error) {
@@ -145,14 +147,14 @@ func (i *TalosInitializer) GetWatchEndpoints(scenario string) ([]string, error) 
 		return nil, fmt.Errorf("the scenario %s does not exist", scenario)
 	}
 
-	hypervisors, nodeNames := config.GetHypervisorsAndNodes()
+	hypervisors, nodes := config.GetHypervisorsAndNodes()
 
-	for ip := range hypervisors {
-		endpoints = append(endpoints, fmt.Sprintf("%s:22", ip))
+	for _, cfg := range hypervisors {
+		endpoints = append(endpoints, fmt.Sprintf("%s:22", cfg.IP))
 	}
 
-	for _, name := range nodeNames {
-		endpoints = append(endpoints, fmt.Sprintf("%s:50000", config.Nodes[name].IP))
+	for _, cfg := range nodes {
+		endpoints = append(endpoints, fmt.Sprintf("%s:50000", cfg.IP))
 	}
 	return endpoints, nil
 }
@@ -214,7 +216,13 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	}
 	talosConfig := filepath.Join(i.scenariosBaseDir, scenario, "talosconfig")
 
-	hypervisors, nodeNames := config.GetHypervisorsAndNodes()
+	hypervisors, nodes := config.GetHypervisorsAndNodes()
+	nodesByHypervisor, err := groupNodesByHypervisor(hypervisors, nodes)
+	if err != nil {
+		log.Error("invalid hypervisor configuration", "error", err)
+		i.sendStatusUpdate(InitializerStatus{LabName: scenario, Failed: true})
+		return
+	}
 	nodeNameByIP, err := i.GetTalosNodeNames(scenario)
 	if err != nil {
 		log.Error("invalid node names", "error", err)
@@ -229,7 +237,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	diskWipeDone := make(chan struct{})
 
 	nodeEndpointMap := map[string]NodeConfig{}
-	hypervisorEndpointMap := map[string]string{}
+	hypervisorEndpointMap := map[string]NodeConfig{}
 	waitingNodes := map[string]NodeConfig{}
 	diskWipeMap := map[string]NodeConfig{}
 
@@ -250,25 +258,24 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 	}
 	drainChans()
 
-	for ip := range hypervisors {
-		hypervisorEndpointMap[fmt.Sprintf("%s:22", ip)] = ip
+	for _, cfg := range hypervisors {
+		hypervisorEndpointMap[fmt.Sprintf("%s:22", cfg.IP)] = cfg
 	}
 
-	for _, name := range nodeNames {
-		node := config.Nodes[name]
-		nodeEndpointMap[fmt.Sprintf("%s:50000", node.IP)] = node
-		waitingNodes[name] = node
+	for _, cfg := range nodes {
+		nodeEndpointMap[fmt.Sprintf("%s:50000", cfg.IP)] = cfg
+		waitingNodes[cfg.Name] = cfg
 
 		// Physical or hypervisor nodes are bare metal so their disk needs to be
 		// wiped before launching a lab using a physical Talos node. This is only
 		// required for a Talos node (since the hypervisors autowipe), but it doesn't
 		// hurt to do all of them if we have to do one of them
-		switch node.Type {
+		switch cfg.Type {
 		case "physical":
 			labHasPhysicalNodes = true
 			fallthrough
 		case "hypervisor":
-			diskWipeMap[node.IP] = node
+			diskWipeMap[cfg.IP] = cfg
 		}
 	}
 
@@ -276,7 +283,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 		needDiskWipe = true
 	}
 
-	log.Info("initializing scenario", "numHypervisors", len(hypervisors), "numNodes", len(nodeNames), "labHasPhysicalNodes", labHasPhysicalNodes, "needDiskWipe", needDiskWipe)
+	log.Info("initializing scenario", "numHypervisors", len(hypervisors), "numNodes", len(nodes), "labHasPhysicalNodes", labHasPhysicalNodes, "needDiskWipe", needDiskWipe)
 
 	// Always consume the callbacks to avoid blocking the main loop
 	go func() {
@@ -315,7 +322,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 
 	initStatus := &InitializerStatus{
 		NumHypervisors: len(hypervisors),
-		NumNodes:       len(nodeNames),
+		NumNodes:       len(nodes),
 		CurrentStep:    "init",
 		LabName:        scenario,
 		TimeSpent:      map[string]int{},
@@ -469,11 +476,11 @@ INITLOOP:
 
 			// Take the next action on the port
 			for _, endpoint := range endpointsDown {
-				_, isHypervisor := hypervisorEndpointMap[endpoint]
+				hypervisor, isHypervisor := hypervisorEndpointMap[endpoint]
 
-				if ip, ok := waitingHypervisors[endpoint]; isHypervisor && !ok {
-					log.Warn("hypervisor is down after reporting up", "ip", ip)
-					waitingHypervisors[endpoint] = hypervisorEndpointMap[endpoint]
+				if _, ok := waitingHypervisors[endpoint]; isHypervisor && !ok {
+					log.Warn("hypervisor is down after reporting up", "ip", hypervisor.IP)
+					waitingHypervisors[endpoint] = hypervisor
 					initStatus.InitializedHypervisors--
 				} else if node, ok := nodeEndpointMap[endpoint]; ok {
 					log.Warn("node is down after reporting up", "name", node.Name)
@@ -482,12 +489,12 @@ INITLOOP:
 				}
 			}
 			for _, endpoint := range endpointsUp {
-				if ip, ok := waitingHypervisors[endpoint]; ok {
-					log.Info(fmt.Sprintf("hypervisor is up - starting %d VMs", len(hypervisors[ip])), "ip", ip)
-					hypervisorAddr := hypervisorEndpointMap[endpoint]
+				if cfg, ok := waitingHypervisors[endpoint]; ok {
+					vms := nodesByHypervisor[cfg.NodeName]
+					log.Info(fmt.Sprintf("hypervisor is up - starting %d VMs", len(vms)), "ip", cfg.IP)
 					delete(waitingHypervisors, endpoint)
 					initStatus.InitializedHypervisors++
-					go StartVMsOnHypervisor(controlContext, hypervisorAddr, hypervisors[ip], log)
+					go StartVMsOnHypervisor(controlContext, cfg.IP, vms, log)
 
 				} else if node, ok := nodeEndpointMap[endpoint]; ok {
 					log.Debug("node IP is up", "name", node.Name)
@@ -609,25 +616,43 @@ INITLOOP:
 	log.Info("initialization complete")
 }
 
-func (config ScenarioConfig) GetHypervisorsAndNodes() (map[string][]NodeConfig, []string) {
-	hypervisors := map[string][]NodeConfig{}
-	nodes := []string{}
+func (config ScenarioConfig) GetHypervisorsAndNodes() ([]NodeConfig, []NodeConfig) {
+	hypervisors := []NodeConfig{}
+	nodes := []NodeConfig{}
 
 	for _, cfg := range config.Nodes {
-		if cfg.Hypervisor.IP != "" {
-			if hypervisors[cfg.Hypervisor.IP] == nil {
-				hypervisors[cfg.Hypervisor.IP] = []NodeConfig{}
-			}
-
-			hypervisors[cfg.Hypervisor.IP] = append(hypervisors[cfg.Hypervisor.IP], cfg)
+		if cfg.Type == "hypervisor" {
+			hypervisors = append(hypervisors, cfg)
+			continue
 		}
 
-		if cfg.Type != "hypervisor" {
-			nodes = append(nodes, cfg.Name)
-		}
+		nodes = append(nodes, cfg)
 	}
 
 	return hypervisors, nodes
+}
+
+func groupNodesByHypervisor(hypervisors, nodes []NodeConfig) (map[string][]NodeConfig, error) {
+	grouped := make(map[string][]NodeConfig, len(hypervisors))
+	for _, hypervisor := range hypervisors {
+		if hypervisor.NodeName == "" {
+			return nil, fmt.Errorf("hypervisor %q has no nodename", hypervisor.Name)
+		}
+		if _, exists := grouped[hypervisor.NodeName]; exists {
+			return nil, fmt.Errorf("duplicate hypervisor nodename %q", hypervisor.NodeName)
+		}
+		grouped[hypervisor.NodeName] = nil
+	}
+	for _, node := range nodes {
+		if node.Type != "virtual" {
+			continue
+		}
+		if _, exists := grouped[node.Hypervisor.Name]; !exists {
+			return nil, fmt.Errorf("virtual node %q references unknown hypervisor %q", node.Name, node.Hypervisor.Name)
+		}
+		grouped[node.Hypervisor.Name] = append(grouped[node.Hypervisor.Name], node)
+	}
+	return grouped, nil
 }
 
 func waitContext(ctx context.Context, duration time.Duration) error {

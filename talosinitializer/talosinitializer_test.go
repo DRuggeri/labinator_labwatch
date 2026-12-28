@@ -32,8 +32,78 @@ func TestInitializerDerivesNamesFromScenarioKeys(t *testing.T) {
 		t.Fatalf("unexpected expected names: %v", names)
 	}
 	_, nodes := initializer.scenarioConfig["example"].GetHypervisorsAndNodes()
-	if len(nodes) != 1 || nodes[0] != "node-one" {
-		t.Fatalf("unexpected node names: %v", nodes)
+	if len(nodes) != 1 || nodes[0].Name != "node-one" {
+		t.Fatalf("unexpected nodes: %v", nodes)
+	}
+}
+
+func TestGroupNodesByHypervisor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "configs.yaml")
+	data := []byte(`example:
+  nodes:
+    vm-one:
+      type: virtual
+      hypervisor:
+        name: host-one
+        ip: 192.0.2.99
+    vm-two:
+      type: virtual
+      hypervisor:
+        name: host-two
+    kvm-one:
+      type: hypervisor
+      name: kvm-one
+      nodename: host-one
+      ip: 192.0.2.1
+    kvm-two:
+      type: hypervisor
+      name: kvm-two
+      nodename: host-two
+      ip: 192.0.2.2
+`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	initializer, err := NewTalosInitializer(path, dir, "", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hypervisors, nodes := initializer.scenarioConfig["example"].GetHypervisorsAndNodes()
+	grouped, err := groupNodesByHypervisor(hypervisors, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hypervisor := range hypervisors {
+		vms := grouped[hypervisor.NodeName]
+		want := map[string]string{"host-one": "vm-one", "host-two": "vm-two"}[hypervisor.NodeName]
+		if want == "" || len(vms) != 1 || vms[0].Name != want {
+			t.Errorf("VMs for %q = %v, want %q", hypervisor.NodeName, vms, want)
+		}
+	}
+	if len(hypervisors) != 2 {
+		t.Fatalf("got %d hypervisors, want 2", len(hypervisors))
+	}
+}
+
+func TestGroupNodesByHypervisorRejectsInvalidReferences(t *testing.T) {
+	tests := []struct {
+		name        string
+		hypervisors []NodeConfig
+		nodes       []NodeConfig
+	}{
+		{"missing nodename", []NodeConfig{{Name: "kvm"}}, nil},
+		{"duplicate nodename", []NodeConfig{{NodeName: "host"}, {NodeName: "host"}}, nil},
+		{"unknown hypervisor", []NodeConfig{{NodeName: "host"}}, []NodeConfig{{Name: "vm", Type: "virtual", Hypervisor: HypervisorInfo{Name: "other"}}}},
+		{"missing hypervisor name", []NodeConfig{{NodeName: "host"}}, []NodeConfig{{Name: "vm", Type: "virtual"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := groupNodesByHypervisor(tt.hypervisors, tt.nodes); err == nil {
+				t.Fatal("expected invalid hypervisor configuration error")
+			}
+		})
 	}
 }
 
