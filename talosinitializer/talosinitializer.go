@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DRuggeri/labwatch/labnodestatus"
+
 	"github.com/DRuggeri/labwatch/lablinkmanager"
 	"github.com/DRuggeri/labwatch/powerman"
 	"github.com/DRuggeri/labwatch/watchers/callbacks"
@@ -52,6 +54,7 @@ type InitializerStatus struct {
 	CurrentStep            string
 	Failed                 bool
 	TimeSpent              map[string]int
+	LabNodeStatus          labnodestatus.LabNodeStatus
 }
 
 type ScenarioConfig struct {
@@ -223,6 +226,7 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 		i.sendStatusUpdate(InitializerStatus{LabName: scenario, Failed: true})
 		return
 	}
+
 	nodeNameByIP, err := i.GetTalosNodeNames(scenario)
 	if err != nil {
 		log.Error("invalid node names", "error", err)
@@ -326,6 +330,11 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 		CurrentStep:    "init",
 		LabName:        scenario,
 		TimeSpent:      map[string]int{},
+		LabNodeStatus: labnodestatus.LabNodeStatus{
+			LeftMonitor:  labnodestatus.LabNodeStatePreparing,
+			RightMonitor: labnodestatus.LabNodeStatePreparing,
+			Statusinator: labnodestatus.LabNodeStatePreparing,
+		},
 	}
 	i.updateStep(initStatus, "secret gen", log)
 
@@ -368,6 +377,9 @@ func (i *TalosInitializer) Initialize(controlContext context.Context, scenario s
 
 	// Boot the boxes! We also set the lastlab so we can know if the disks
 	// potentially need to be wiped
+	initStatus.LabNodeStatus.LeftMonitor = labnodestatus.LabNodeStateReady
+	//initStatus.LabNodeStatus.RightMonitor = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Statusinator = labnodestatus.LabNodeStateReady
 	i.updateStep(initStatus, "powerup", log)
 	err = os.WriteFile(i.lastLabFile, []byte(scenario), 0644)
 	if err != nil {
@@ -464,9 +476,11 @@ INITLOOP:
 				if !currentStatus[endpoint] && up {
 					endpointsUp = append(endpointsUp, endpoint)
 					log.Debug("endpoint has come up", "endpoint", endpoint)
+					setLabNodeState(&initStatus.LabNodeStatus, nodeEndpointMap[endpoint], labnodestatus.LabNodeStateProvisioning)
 				} else if currentStatus[endpoint] && !up {
 					endpointsDown = append(endpointsDown, endpoint)
 					log.Warn("endpoint has gone down", "endpoint", endpoint)
+					setLabNodeState(&initStatus.LabNodeStatus, nodeEndpointMap[endpoint], labnodestatus.LabNodeStateBooting)
 				} else if currentStatus[endpoint] == up {
 					log.Debug("endpoint status unchanged", "endpoint", endpoint)
 				} else {
@@ -495,7 +509,7 @@ INITLOOP:
 					delete(waitingHypervisors, endpoint)
 					initStatus.InitializedHypervisors++
 					go StartVMsOnHypervisor(controlContext, cfg.IP, vms, log)
-
+					setLabNodeState(&initStatus.LabNodeStatus, cfg, labnodestatus.LabNodeStateProvisioning)
 				} else if node, ok := nodeEndpointMap[endpoint]; ok {
 					log.Debug("node IP is up", "name", node.Name)
 				} else {
@@ -563,6 +577,12 @@ INITLOOP:
 	// All the nodes have been reconfigured so we can now bootstrap via any control plane node
 	for name, node := range config.Nodes {
 		if node.Role == "controlplane" {
+			initStatus.LabNodeStatus.Node1 = labnodestatus.LabNodeStateSetup
+			initStatus.LabNodeStatus.Node2 = labnodestatus.LabNodeStateSetup
+			initStatus.LabNodeStatus.Node3 = labnodestatus.LabNodeStateSetup
+			initStatus.LabNodeStatus.Node4 = labnodestatus.LabNodeStateSetup
+			initStatus.LabNodeStatus.Node5 = labnodestatus.LabNodeStateSetup
+			initStatus.LabNodeStatus.Node6 = labnodestatus.LabNodeStateSetup
 			i.updateStep(initStatus, "bootstrapping", log)
 			log.Info("bootstrapping Kubernetes through control plane node", "node", name)
 			err = BootstrapEtcd(controlContext, talosConfig, node.IP, scenario, i.k8sContext, log)
@@ -585,6 +605,12 @@ INITLOOP:
 	go i.watchPods(podWatchCtx, initStatus, log)
 
 	// Install additional stuff
+	initStatus.LabNodeStatus.Node1 = labnodestatus.LabNodeStateInitializing
+	initStatus.LabNodeStatus.Node2 = labnodestatus.LabNodeStateInitializing
+	initStatus.LabNodeStatus.Node3 = labnodestatus.LabNodeStateInitializing
+	initStatus.LabNodeStatus.Node4 = labnodestatus.LabNodeStateInitializing
+	initStatus.LabNodeStatus.Node5 = labnodestatus.LabNodeStateInitializing
+	initStatus.LabNodeStatus.Node6 = labnodestatus.LabNodeStateInitializing
 	i.updateStep(initStatus, "finalizing", log)
 	err = FinalizeInstall(controlContext, log)
 	if controlContext.Err() != nil {
@@ -597,6 +623,12 @@ INITLOOP:
 		return
 	}
 
+	initStatus.LabNodeStatus.Node1 = labnodestatus.LabNodeStateFinalizing
+	initStatus.LabNodeStatus.Node2 = labnodestatus.LabNodeStateFinalizing
+	initStatus.LabNodeStatus.Node3 = labnodestatus.LabNodeStateFinalizing
+	initStatus.LabNodeStatus.Node4 = labnodestatus.LabNodeStateFinalizing
+	initStatus.LabNodeStatus.Node5 = labnodestatus.LabNodeStateFinalizing
+	initStatus.LabNodeStatus.Node6 = labnodestatus.LabNodeStateFinalizing
 	i.updateStep(initStatus, "starting", log)
 	log.Info("awaiting pod starts")
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -612,6 +644,15 @@ INITLOOP:
 
 	podWatchCancel()
 
+	initStatus.LabNodeStatus.LeftMonitor = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.RightMonitor = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Statusinator = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Node1 = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Node2 = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Node3 = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Node4 = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Node5 = labnodestatus.LabNodeStateReady
+	initStatus.LabNodeStatus.Node6 = labnodestatus.LabNodeStateReady
 	i.updateStep(initStatus, "done", log)
 	log.Info("initialization complete")
 }
@@ -630,6 +671,23 @@ func (config ScenarioConfig) GetHypervisorsAndNodes() ([]NodeConfig, []NodeConfi
 	}
 
 	return hypervisors, nodes
+}
+
+func setLabNodeState(status *labnodestatus.LabNodeStatus, node NodeConfig, state labnodestatus.LabNodeState) {
+	switch node.NodeName {
+	case "node1":
+		status.Node1 = state
+	case "node2":
+		status.Node2 = state
+	case "node3":
+		status.Node3 = state
+	case "node4":
+		status.Node4 = state
+	case "node5":
+		status.Node5 = state
+	case "node6":
+		status.Node6 = state
+	}
 }
 
 func groupNodesByHypervisor(hypervisors, nodes []NodeConfig) (map[string][]NodeConfig, error) {

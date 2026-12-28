@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,50 +14,6 @@ import (
 
 	"github.com/jacobsa/go-serial/serial"
 )
-
-var Presets = map[string]Preset{
-	"solid": {
-		EffectId:  "solid",
-		Speed:     intPtr(0),
-		Intensity: intPtr(255),
-		Colors:    [][]int{{255, 255, 255, 255}},
-	},
-	"blink": {
-		EffectId:  "blink",
-		Speed:     intPtr(1),
-		Intensity: intPtr(255),
-		Colors:    [][]int{{255, 255, 255}},
-	},
-	"breathe": {
-		EffectId:  "breathe",
-		Speed:     intPtr(0),
-		Intensity: intPtr(128),
-		Colors: [][]int{
-			{203, 219, 255, 255},
-			{0, 0, 0, 0},
-			{0, 0, 0, 0},
-		},
-	},
-	"heartbeat": {
-		EffectId:  "heartbeat",
-		Speed:     intPtr(0),
-		Intensity: intPtr(32),
-		Colors:    [][]int{{255, 0, 0}},
-	},
-	"spin": {
-		EffectId:  "spin",
-		Speed:     intPtr(128),
-		Intensity: intPtr(128),
-		Colors:    [][]int{{0, 0, 255}},
-	},
-}
-
-type Preset struct {
-	EffectId  string  `json:"effectId"`
-	Speed     *int    `json:"speed"`
-	Intensity *int    `json:"intensity"`
-	Colors    [][]int `json:"colors"`
-}
 
 type Segment struct {
 	ID        int     `json:"id"`
@@ -81,22 +38,23 @@ type WLEDManager struct {
 	reader  *bufio.Reader
 	verbose bool
 	mu      sync.Mutex
+	log     *slog.Logger
 }
 
 var segments = map[string]string{
 	"leftmonitor":  "0",
 	"rightmonitor": "1",
-	"Statusinator": "2",
-	"Ignore":       "3",
-	"Node1":        "4",
-	"Node2":        "5",
-	"Node3":        "6",
-	"Node4":        "7",
-	"Node5":        "8",
-	"Node6":        "9",
+	"statusinator": "2",
+	"ignore":       "3",
+	"node1":        "4",
+	"node2":        "5",
+	"node3":        "6",
+	"node4":        "7",
+	"node5":        "8",
+	"node6":        "9",
 }
 
-func NewWLEDManager(portName string, baudRate uint, verbose bool) (*WLEDManager, error) {
+func NewWLEDManager(portName string, baudRate uint, verbose bool, log *slog.Logger) (*WLEDManager, error) {
 	if baudRate == 0 {
 		baudRate = 115200
 	}
@@ -123,6 +81,7 @@ func NewWLEDManager(portName string, baudRate uint, verbose bool) (*WLEDManager,
 		reader:  bufio.NewReader(port),
 		mu:      sync.Mutex{},
 		verbose: verbose,
+		log:     log,
 	}, nil
 }
 
@@ -136,14 +95,22 @@ func (m *WLEDManager) Get() (string, error) {
 }
 
 func (m *WLEDManager) SetSegmentToPreset(on bool, preset string, seg ...string) (string, error) {
+	m.log.Info("setting segment to preset", "on", on, "preset", preset, "segments", seg)
 	segs := make([]Segment, len(seg))
 	for i, s := range seg {
 		p, ok := Presets[preset]
 		if !ok {
+			m.log.Error("invalid preset passed", "preset", preset)
+			continue
+		}
+
+		id := parseSegment(s)
+		if id == -1 {
+			m.log.Error("invalid segment passed", "segment", s)
 			continue
 		}
 		segs[i] = Segment{
-			ID:        parseSegment(s),
+			ID:        id,
 			On:        boolPtr(on),
 			Color:     p.Colors,
 			EffectId:  intPtr(parseEffect(p.EffectId)),
@@ -155,10 +122,16 @@ func (m *WLEDManager) SetSegmentToPreset(on bool, preset string, seg ...string) 
 }
 
 func (m *WLEDManager) SetSegment(on bool, effect string, speed *int, intensity *int, colors [][]int, seg ...string) (string, error) {
+	m.log.Info("setting segment", "on", on, "effect", effect, "speed", speed, "intensity", intensity, "colors", colors, "segments", seg)
 	segs := make([]Segment, len(seg))
 	for i, s := range seg {
+		id := parseSegment(s)
+		if id == -1 {
+			m.log.Error("invalid segment passed", "segment", s)
+			continue
+		}
 		segs[i] = Segment{
-			ID:        parseSegment(s),
+			ID:        id,
 			On:        boolPtr(on),
 			Color:     colors,
 			Speed:     speed,

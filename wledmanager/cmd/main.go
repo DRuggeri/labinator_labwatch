@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -77,8 +78,11 @@ Examples:
 }
 
 func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
 	err := run(os.Args[1:], os.Stdout, func(port string, baud uint) (manager, error) {
-		return wledmanager.NewWLEDManager(port, baud, true)
+		return wledmanager.NewWLEDManager(port, baud, true, logger)
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

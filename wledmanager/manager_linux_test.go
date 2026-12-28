@@ -23,7 +23,7 @@ func TestSerialTimeoutKeepsPortUsable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := NewWLEDManager(fmt.Sprintf("/dev/pts/%d", terminalNumber), 115200, true)
+	manager, err := NewWLEDManager(fmt.Sprintf("/dev/pts/%d", terminalNumber), 115200, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

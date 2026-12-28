@@ -94,7 +94,7 @@ func TestSendCommandShortWrite(t *testing.T) {
 }
 
 func TestNewWLEDManagerInvalidPort(t *testing.T) {
-	if manager, err := NewWLEDManager("/nonexistent/wled-serial-port", 115200, true); err == nil {
+	if manager, err := NewWLEDManager("/nonexistent/wled-serial-port", 115200, true, nil); err == nil {
 		manager.Close()
 		t.Fatal("expected an error opening an invalid port")
 	}

@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/DRuggeri/labwatch/labnodestatus"
 	"github.com/DRuggeri/labwatch/powerman"
 	"github.com/DRuggeri/labwatch/switchman"
 	"github.com/DRuggeri/labwatch/talosinitializer"
@@ -18,6 +19,7 @@ import (
 // LabStatus represents the overall status of the lab infrastructure.
 type LabStatus struct {
 	Initializer talosinitializer.InitializerStatus `json:"initializer"`
+	NodeStatus  labnodestatus.LabNodeStatus        `json:"nodeStatus"`
 	Kubernetes  kubernetes.KubeStatus              `json:"kubernetes"`
 	Talos       map[string]talos.NodeStatus        `json:"talos"`
 	Power       powerman.PowerStatus               `json:"power"`

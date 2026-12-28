@@ -26,6 +26,7 @@ import (
 	"github.com/DRuggeri/labwatch/handlers/scalerhandler"
 	"github.com/DRuggeri/labwatch/handlers/statushandler"
 	"github.com/DRuggeri/labwatch/lablinkmanager"
+	"github.com/DRuggeri/labwatch/labnodestatus"
 	"github.com/DRuggeri/labwatch/powerman"
 	"github.com/DRuggeri/labwatch/routerman"
 	"github.com/DRuggeri/labwatch/statusinator"
@@ -189,6 +190,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	wledManager, err := wledmanager.NewWLEDManager(cfg.WledPort, cfg.WledBaudRate, false, log)
+	if err != nil {
+		log.Error("failed to initialize WLED manager", "error", err)
+		return
+	}
+
 	statinator, err := statusinator.NewStatusinator(cfg.StatusinatorPort, cfg.StatusLogFilters, log)
 	if err != nil {
 		log.Error("failed to create the statusinator", "error", err.Error())
@@ -229,7 +236,7 @@ func main() {
 
 	cbWatcher, _ := callbacks.NewCallbackWatcher(mainCtx, log)
 
-	watcherCancel, err := startWatchers(mainCtx, cfg, activeLab, pMan, sMan, cbWatcher, nil, statusWatcher, eventReceiveHandler, log)
+	watcherCancel, err := startWatchers(mainCtx, cfg, activeLab, pMan, sMan, wledManager, cbWatcher, nil, statusWatcher, eventReceiveHandler, log)
 	if err != nil {
 		log.Error("failed to start watchers", "error", err.Error())
 		os.Exit(1)
@@ -239,6 +246,7 @@ func main() {
 	mux.Handle("/power", pMan)
 	mux.Handle("/router/", rMan)
 	mux.Handle("/switch", sMan)
+	mux.Handle("/wled", wledManager)
 	mux.Handle("/callbacks", cbWatcher)
 
 	reliabilityHandler, err := reliabilitytesthandler.NewReliabilityTestHandler(cfg.ReliabilityTest, log)
@@ -267,7 +275,7 @@ func main() {
 		cbWatcher.Reset()
 		statusWatcher.ResetStatus()
 		loadWatcher.Reset()
-		watcherCancel, err = startWatchers(mainCtx, cfg, activeLab, pMan, sMan, cbWatcher, initializer, statusWatcher, eventReceiveHandler, log)
+		watcherCancel, err = startWatchers(mainCtx, cfg, activeLab, pMan, sMan, wledManager, cbWatcher, initializer, statusWatcher, eventReceiveHandler, log)
 		if err != nil {
 			log.Error("failed to restart watchers", "error", err.Error())
 			os.Exit(1)
@@ -447,13 +455,6 @@ func main() {
 	mux.Handle("/status", statusHandler)
 	mux.Handle("/events", eventSendHandler)
 
-	wledManager, err := wledmanager.NewWLEDManager(cfg.WledPort, cfg.WledBaudRate, false)
-	if err != nil {
-		log.Error("failed to initialize WLED manager", "error", err)
-		return
-	}
-	mux.HandleFunc("/wled", wledManager.ServeHTTP)
-
 	browserHandler, _ := browserhandler.NewBrowserHandler(log)
 	mux.HandleFunc("/navigate", func(w http.ResponseWriter, r *http.Request) {
 		wMan.Kill(wm.WMScreenRight)
@@ -587,22 +588,22 @@ func main() {
 		os.Exit(0)
 	}()
 
-	// All set - turn off the lights
-	_, err = wledManager.SetSegment(false, "", nil, nil, nil, "Node1", "Node2", "Node3", "Node4", "Node5", "Node6", "Ignore")
+	// All set - turn off the lights to the nodes
+	_, err = wledManager.SetSegmentToPreset(true, "off", "node1", "node2", "node3", "node4", "node5", "node6", "ignore")
 	if err != nil {
 		log.With("operation", "main", "error", err.Error()).Info("failed to turn off lights")
 	}
-	// All set - turn off the lights
-	_, err = wledManager.SetSegment(true, "solid", nil, nil, [][]int{{0, 255, 0, 0}}, "leftmonitor", "rightmonitor", "statusinator")
+	// ...and set the lights on our status managers to solid white
+	_, err = wledManager.SetSegment(true, "solid", nil, nil, [][]int{{0, 0, 0, 255}}, "leftmonitor", "rightmonitor", "statusinator")
 	if err != nil {
-		log.With("operation", "main", "error", err.Error()).Info("failed to set controller lights to solid green")
+		log.With("operation", "main", "error", err.Error()).Info("failed to set controller lights to solid white")
 	}
 
 	err = http.ListenAndServe(":8080", mux)
 	log.With("operation", "main", "error", err.Error()).Info("shutting down")
 }
 
-func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *powerman.PowerManager, sMan *switchman.SwitchManager, cbWatcher *callbacks.CallbackWatcher, initializer *talosinitializer.TalosInitializer, statusReceiveHandler *statushandler.StatusWatcher, eventReceiveHandler *eventhandler.EventReceiveHandler, log *slog.Logger) (context.CancelFunc, error) {
+func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *powerman.PowerManager, sMan *switchman.SwitchManager, wMan *wledmanager.WLEDManager, cbWatcher *callbacks.CallbackWatcher, initializer *talosinitializer.TalosInitializer, statusReceiveHandler *statushandler.StatusWatcher, eventReceiveHandler *eventhandler.EventReceiveHandler, log *slog.Logger) (context.CancelFunc, error) {
 	log = log.With("operation", "startWatchers")
 
 	var err error
@@ -670,6 +671,21 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 	}
 	rInfo := make(chan openwrt.OpenWrtStatus)
 	go rWatcher.Watch(ctx, rInfo)
+
+	wInfo := make(chan labnodestatus.LabNodeStatus, 9)
+	go wMan.Watch(ctx, wInfo)
+	// If we're launching a lab, set initial status of our "control" nodes at the top of Labinatorr
+	wInfo <- labnodestatus.LabNodeStatus{
+		LeftMonitor:  labnodestatus.LabNodeStatePreparing,
+		RightMonitor: labnodestatus.LabNodeStatePreparing,
+		Statusinator: labnodestatus.LabNodeStatePreparing,
+		Node1:        labnodestatus.LabNodeStatePreparing,
+		Node2:        labnodestatus.LabNodeStatePreparing,
+		Node3:        labnodestatus.LabNodeStatePreparing,
+		Node4:        labnodestatus.LabNodeStatePreparing,
+		Node5:        labnodestatus.LabNodeStatePreparing,
+		Node6:        labnodestatus.LabNodeStatePreparing,
+	}
 
 	portWatcher, err := port.NewPortWatcher(ctx, endpoints, cfg.PortWatchTrace, log)
 	if err != nil {
@@ -741,6 +757,14 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 			case i, ok := <-iInfo:
 				if ok {
 					updatedStatus = statusReceiveHandler.GetCurrentStatus()
+
+					// It's possible lab node state has changed - send that along
+					select {
+					case wInfo <- i.LabNodeStatus:
+					default:
+						log.Error("not broadcasting node status update to wled manager - channel is full")
+					}
+
 					updatedStatus.Initializer = i
 					broadcastStatusUpdate = true
 				} else {
@@ -762,7 +786,58 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 			case p, ok := <-pInfo:
 				if ok {
 					updatedStatus = statusReceiveHandler.GetCurrentStatus()
+
+					// Power changed - ensure node status matches ("" is unknown state, which is ignored)
+					nodeStatus := labnodestatus.LabNodeStatus{}
+					if updatedStatus.Power.P1 != p.P1 {
+						if p.P1 {
+							nodeStatus.Node1 = labnodestatus.LabNodeStateBooting
+						} else {
+							nodeStatus.Node1 = labnodestatus.LabNodeStateOff
+						}
+					}
+					if updatedStatus.Power.P2 != p.P2 {
+						if p.P2 {
+							nodeStatus.Node2 = labnodestatus.LabNodeStateBooting
+						} else {
+							nodeStatus.Node2 = labnodestatus.LabNodeStateOff
+						}
+					}
+					if updatedStatus.Power.P3 != p.P3 {
+						if p.P3 {
+							nodeStatus.Node3 = labnodestatus.LabNodeStateBooting
+						} else {
+							nodeStatus.Node3 = labnodestatus.LabNodeStateOff
+						}
+					}
+					if updatedStatus.Power.P4 != p.P4 {
+						if p.P4 {
+							nodeStatus.Node4 = labnodestatus.LabNodeStateBooting
+						} else {
+							nodeStatus.Node4 = labnodestatus.LabNodeStateOff
+						}
+					}
+					if updatedStatus.Power.P5 != p.P5 {
+						if p.P5 {
+							nodeStatus.Node5 = labnodestatus.LabNodeStateBooting
+						} else {
+							nodeStatus.Node5 = labnodestatus.LabNodeStateOff
+						}
+					}
+					if updatedStatus.Power.P6 != p.P6 {
+						if p.P6 {
+							nodeStatus.Node6 = labnodestatus.LabNodeStateBooting
+						} else {
+							nodeStatus.Node6 = labnodestatus.LabNodeStateOff
+						}
+					}
+					select {
+					case wInfo <- nodeStatus:
+					default:
+						log.Error("not broadcasting node status update to wled manager - channel is full")
+					}
 					updatedStatus.Power = p
+					updatedStatus.NodeStatus = nodeStatus
 					broadcastStatusUpdate = true
 				} else {
 					log.Error("error encountered reading power status")
