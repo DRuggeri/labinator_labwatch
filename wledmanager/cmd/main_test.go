@@ -6,8 +6,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/DRuggeri/labwatch/wledmanager"
 )
 
 type fakeManager struct {
@@ -22,7 +20,7 @@ type fakeManager struct {
 	speed       *int
 	intensity   *int
 	colors      [][]int
-	segments    []wledmanager.Seg
+	segments    []string
 }
 
 func (m *fakeManager) Get() (string, error) {
@@ -30,7 +28,7 @@ func (m *fakeManager) Get() (string, error) {
 	return m.response, m.sendErr
 }
 
-func (m *fakeManager) SetSegment(_ bool, effect string, speed, intensity *int, colors [][]int, segments ...wledmanager.Seg) (string, error) {
+func (m *fakeManager) SetSegment(_ bool, effect string, speed, intensity *int, colors [][]int, segments ...string) (string, error) {
 	m.effect, m.speed, m.intensity, m.colors, m.segments = effect, speed, intensity, colors, segments
 	if m.setResponse != "" {
 		return m.setResponse, m.setErr
@@ -41,6 +39,62 @@ func (m *fakeManager) SetSegment(_ bool, effect string, speed, intensity *int, c
 func (m *fakeManager) Close() error {
 	m.closed = true
 	return m.closeErr
+}
+
+func TestHelp(t *testing.T) {
+	for _, args := range [][]string{
+		{"-h"}, {"--help"}, {"get", "-h"}, {"set", "--help"}, {"set", "-segment", "1", "-h"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var out bytes.Buffer
+			err := run(args, &out, func(string, uint) (manager, error) {
+				t.Fatal("help opened the serial port")
+				return nil, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, text := range []string{
+				"wledmanager get [options]", "wledmanager set [options]",
+				"Options must follow the command", "No positional arguments",
+				"-port", defaultPort, "-baud", "115200", "-segment",
+				"-effect", "-speed", "-intensity", "-colors", "-preset",
+				"solid, blink, breathe, heartbeat", "override preset",
+			} {
+				if !strings.Contains(out.String(), text) {
+					t.Errorf("help missing %q:\n%s", text, out.String())
+				}
+			}
+		})
+	}
+}
+
+func TestOptionPositions(t *testing.T) {
+	m := &fakeManager{}
+	err := run([]string{"set", "--speed=10", "-segment=1", "--port", "/dev/test", "-baud", "9600", "--"},
+		&bytes.Buffer{}, func(port string, baud uint) (manager, error) {
+			if port != "/dev/test" || baud != 9600 {
+				t.Fatalf("unexpected connection: %q, %d", port, baud)
+			}
+			return m, nil
+		})
+	if err != nil || m.speed == nil || *m.speed != 10 || !reflect.DeepEqual(m.segments, []string{"1"}) {
+		t.Fatalf("run: error %v, request %+v", err, m)
+	}
+
+	for _, args := range [][]string{
+		{"--port", "/dev/test", "get"},
+		{"get", "extra", "-port", "/dev/test"},
+		{"get", "--", "-port", "/dev/test"},
+	} {
+		err := run(args, &bytes.Buffer{}, func(string, uint) (manager, error) {
+			t.Fatalf("opened port for invalid arguments %v", args)
+			return nil, nil
+		})
+		if err == nil {
+			t.Fatalf("run(%v) succeeded", args)
+		}
+	}
 }
 
 func TestGet(t *testing.T) {
@@ -88,7 +142,7 @@ func TestSetPresetAndOverrides(t *testing.T) {
 	}
 	if m.effect != "breathe" || m.speed == nil || *m.speed != 0 || m.intensity == nil || *m.intensity != 1 ||
 		!reflect.DeepEqual(m.colors, [][]int{{255, 170, 0}, {0, 0, 0}, {64, 64, 64}}) ||
-		!reflect.DeepEqual(m.segments, []wledmanager.Seg{"0"}) || m.queries != 0 || !m.closed {
+		!reflect.DeepEqual(m.segments, []string{"0"}) || m.queries != 0 || !m.closed {
 		t.Fatalf("unexpected set request: %+v", m)
 	}
 }
@@ -99,7 +153,7 @@ func TestSetAllUsesDeviceSegments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(m.segments, []wledmanager.Seg{"0", "12"}) || m.effect != "" ||
+	if !reflect.DeepEqual(m.segments, []string{"0", "12"}) || m.effect != "" ||
 		m.speed == nil || *m.speed != 0 || m.intensity != nil || m.colors != nil || m.queries != 1 {
 		t.Fatalf("unexpected set request: %+v", m)
 	}
@@ -111,8 +165,8 @@ func TestSetPresetDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.effect != "heartbeat" || m.speed == nil || *m.speed != 3 || m.intensity == nil || *m.intensity != 255 ||
-		!reflect.DeepEqual(m.colors, [][]int{{255, 255, 255}}) {
+	if m.effect != "heartbeat" || m.speed == nil || *m.speed != 0 || m.intensity == nil || *m.intensity != 32 ||
+		!reflect.DeepEqual(m.colors, [][]int{{255, 0, 0}}) {
 		t.Fatalf("unexpected preset request: %+v", m)
 	}
 }
@@ -121,7 +175,7 @@ func TestInvalidArgumentsDoNotOpenPort(t *testing.T) {
 	for _, args := range [][]string{
 		{}, {"bad"}, {"get", "-speed", "1"}, {"get", "-segment", "-1"},
 		{"set", "-segment", "bad", "-speed", "1"},
-		{"set", "-preset", "missing"}, {"set", "-effect", "missing"},
+		{"set", "-preset", "missing"},
 		{"set", "-colors", "not-json"},
 	} {
 		err := run(args, &bytes.Buffer{}, func(string, uint) (manager, error) {

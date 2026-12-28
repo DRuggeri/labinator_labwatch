@@ -38,6 +38,7 @@ import (
 	"github.com/DRuggeri/labwatch/watchers/otelfile"
 	"github.com/DRuggeri/labwatch/watchers/port"
 	"github.com/DRuggeri/labwatch/watchers/talos"
+	"github.com/DRuggeri/labwatch/wledmanager"
 	"github.com/DRuggeri/labwatch/wm"
 	"github.com/alecthomas/kingpin/v2"
 	"gopkg.in/yaml.v3"
@@ -76,6 +77,8 @@ type LabwatchConfig struct {
 	PodWatchNamespace   string                         `yaml:"pod-watch-namespace"`
 	DocDir              string                         `yaml:"doc-dir"`
 	ReliabilityTest     *reliabilitytesthandler.Config `yaml:"reliability-test"`
+	WledPort            string                         `yaml:"wled-port"`
+	WledBaudRate        uint                           `yaml:"wled-baud-rate"`
 }
 
 func main() {
@@ -444,6 +447,13 @@ func main() {
 	mux.Handle("/status", statusHandler)
 	mux.Handle("/events", eventSendHandler)
 
+	wledManager, err := wledmanager.NewWLEDManager(cfg.WledPort, cfg.WledBaudRate, false)
+	if err != nil {
+		log.Error("failed to initialize WLED manager", "error", err)
+		return
+	}
+	mux.HandleFunc("/wled", wledManager.ServeHTTP)
+
 	browserHandler, _ := browserhandler.NewBrowserHandler(log)
 	mux.HandleFunc("/navigate", func(w http.ResponseWriter, r *http.Request) {
 		wMan.Kill(wm.WMScreenRight)
@@ -576,6 +586,17 @@ func main() {
 		}
 		os.Exit(0)
 	}()
+
+	// All set - turn off the lights
+	_, err = wledManager.SetSegment(false, "", nil, nil, nil, "Node1", "Node2", "Node3", "Node4", "Node5", "Node6", "Ignore")
+	if err != nil {
+		log.With("operation", "main", "error", err.Error()).Info("failed to turn off lights")
+	}
+	// All set - turn off the lights
+	_, err = wledManager.SetSegment(true, "solid", nil, nil, [][]int{{0, 255, 0, 0}}, "leftmonitor", "rightmonitor", "statusinator")
+	if err != nil {
+		log.With("operation", "main", "error", err.Error()).Info("failed to set controller lights to solid green")
+	}
 
 	err = http.ListenAndServe(":8080", mux)
 	log.With("operation", "main", "error", err.Error()).Info("shutting down")

@@ -17,8 +17,63 @@ const defaultPort = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
 
 type manager interface {
 	Get() (string, error)
-	SetSegment(bool, string, *int, *int, [][]int, ...wledmanager.Seg) (string, error)
+	SetSegment(bool, string, *int, *int, [][]int, ...string) (string, error)
 	Close() error
+}
+
+type options struct {
+	port, segment, effect, colors, preset, on string
+	baud                                      uint
+	speed, intensity                          int
+}
+
+func newFlags(action string, out io.Writer) (*flag.FlagSet, *options) {
+	flags := flag.NewFlagSet(action, flag.ContinueOnError)
+	flags.SetOutput(out)
+	opts := &options{}
+	flags.StringVar(&opts.port, "port", defaultPort, "serial port")
+	flags.UintVar(&opts.baud, "baud", 115200, "serial baud rate")
+	flags.StringVar(&opts.segment, "segment", "", "non-negative segment ID (default: all)")
+	if action == "set" {
+		flags.StringVar(&opts.effect, "effect", "", "effect: solid, blink, breathe, heartbeat")
+		flags.StringVar(&opts.on, "on", "", "turn on (true/false)")
+		flags.IntVar(&opts.speed, "speed", 0, "effect speed (normally 0-255; sent as provided)")
+		flags.IntVar(&opts.intensity, "intensity", 0, "effect intensity (normally 0-255; sent as provided)")
+		flags.StringVar(&opts.colors, "colors", "", "JSON array of RGB or RGBW integer arrays")
+		flags.StringVar(&opts.preset, "preset", "", "preset: solid, blink, breathe, heartbeat (explicit settings override preset)")
+	}
+	return flags, opts
+}
+
+func usage(out io.Writer) {
+	fmt.Fprintln(out, `Usage:
+  wledmanager get [options]
+  wledmanager set [options]
+  wledmanager -h | --help
+
+Commands:
+  get  Print the full WLED response, or one segment with -segment.
+  set  Update all device segments, or one segment with -segment.
+
+Options must follow the command, in any order. Use -name value, --name value,
+-name=value, or --name=value. No positional arguments are accepted after the
+command; -- ends option parsing. Use -h or --help after a command for help.
+
+Get options:`)
+	getFlags, _ := newFlags("get", out)
+	getFlags.PrintDefaults()
+	fmt.Fprintln(out, "\nSet options:")
+	setFlags, _ := newFlags("set", out)
+	setFlags.PrintDefaults()
+	fmt.Fprintln(out, `
+Set options not explicitly supplied are left unchanged unless supplied by a
+preset. Explicit effect, speed, intensity, and colors override preset values.
+Speed, intensity, and color values are sent to WLED without range validation.
+
+Examples:
+  wledmanager get --port /dev/ttyUSB0 --segment 0
+  wledmanager set --segment 0 --preset blink --speed 100
+  wledmanager set --colors '[[255,0,0],[0,0,0]]'`)
 }
 
 func main() {
@@ -32,28 +87,19 @@ func main() {
 }
 
 func run(args []string, out io.Writer, open func(string, uint) (manager, error)) (err error) {
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		usage(out)
+		return nil
+	}
 	if len(args) == 0 || (args[0] != "get" && args[0] != "set") {
-		return errors.New("usage: wledmanager <get|set> [options]")
+		var help strings.Builder
+		usage(&help)
+		return errors.New(strings.TrimSpace(help.String()))
 	}
 	action := args[0]
-	flags := flag.NewFlagSet(action, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	port := flags.String("port", defaultPort, "serial port")
-	baud := flags.Uint("baud", 115200, "serial baud rate")
-	segment := flags.String("segment", "", "segment ID (default: all)")
-	var effectFlag, colors, preset string
-	var speed, intensity int
-	if action == "set" {
-		flags.StringVar(&effectFlag, "effect", "", "effect: solid, blink, breathe, heartbeat")
-		flags.IntVar(&speed, "speed", 0, "effect speed (0-255)")
-		flags.IntVar(&intensity, "intensity", 0, "effect intensity (0-255)")
-		flags.StringVar(&colors, "colors", "", "JSON array of RGB or RGBW arrays")
-		flags.StringVar(&preset, "preset", "", "preset: solid, blink, breathe, heartbeat (explicit settings override preset)")
-	}
+	flags, opts := newFlags(action, io.Discard)
 	flags.Usage = func() {
-		fmt.Fprintf(out, "Usage: wledmanager %s [options]\n", action)
-		flags.SetOutput(out)
-		flags.PrintDefaults()
+		usage(out)
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -66,45 +112,50 @@ func run(args []string, out io.Writer, open func(string, uint) (manager, error))
 	}
 	specified := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { specified[f.Name] = true })
-	var segmentID int
+	segmentId := "unset"
 	if specified["segment"] {
-		segmentID, err = strconv.Atoi(*segment)
-		if err != nil || segmentID < 0 {
-			return fmt.Errorf("invalid segment ID %q", *segment)
+		if !wledmanager.ValidSegment(opts.segment) {
+			return fmt.Errorf("invalid segment ID %q", opts.segment)
 		}
+		segmentId = opts.segment
 	}
 
 	var speedPtr, intensityPtr *int
 	var colorValues [][]int
 	var effect string
+	on := true
 	if action == "set" {
 		if specified["preset"] {
-			p, ok := wledmanager.Presets[preset]
+			p, ok := wledmanager.Presets[opts.preset]
 			if !ok {
-				return fmt.Errorf("unknown preset %q", preset)
+				return fmt.Errorf("unknown preset %q", opts.preset)
 			}
 			effect, speedPtr, intensityPtr, colorValues = p.EffectId, p.Speed, p.Intensity, p.Colors
 		}
 		if specified["effect"] {
-			effect = effectFlag
-		}
-		if effect != "" && effect != "solid" && effect != "blink" && effect != "breathe" && effect != "heartbeat" {
-			return fmt.Errorf("unknown effect %q", effect)
+			effect = opts.effect
 		}
 		if specified["speed"] {
-			speedPtr = &speed
+			speedPtr = &opts.speed
 		}
 		if specified["intensity"] {
-			intensityPtr = &intensity
+			intensityPtr = &opts.intensity
 		}
 		if specified["colors"] {
-			if err := json.Unmarshal([]byte(colors), &colorValues); err != nil {
+			if err := json.Unmarshal([]byte(opts.colors), &colorValues); err != nil {
 				return fmt.Errorf("invalid colors: %w", err)
 			}
 		}
+		if specified["on"] {
+			stateOn, err := strconv.ParseBool(opts.on)
+			if err != nil {
+				return fmt.Errorf("invalid value for on: %w", err)
+			}
+			on = stateOn
+		}
 	}
 
-	m, err := open(*port, *baud)
+	m, err := open(opts.port, opts.baud)
 	if err != nil {
 		return fmt.Errorf("open WLED manager: %w", err)
 	}
@@ -114,9 +165,12 @@ func run(args []string, out io.Writer, open func(string, uint) (manager, error))
 		}
 	}()
 
-	var ids []wledmanager.Seg
+	var ids []string
 	if action == "set" && specified["segment"] {
-		ids = append(ids, wledmanager.Seg(strconv.Itoa(segmentID)))
+		if !wledmanager.ValidSegment(opts.segment) {
+			return fmt.Errorf("invalid segment ID %q", opts.segment)
+		}
+		ids = append(ids, opts.segment)
 	} else {
 		response, err := m.Get()
 		if err != nil {
@@ -134,20 +188,20 @@ func run(args []string, out io.Writer, open func(string, uint) (manager, error))
 			return err
 		}
 		for _, s := range segments {
-			if action == "get" && s.id == segmentID {
+			if action == "get" && s.id == segmentId {
 				_, err = fmt.Fprintln(out, string(s.raw))
 				return err
 			}
-			ids = append(ids, wledmanager.Seg(strconv.Itoa(s.id)))
+			ids = append(ids, s.id)
 		}
 		if action == "get" {
-			return fmt.Errorf("segment %d not found", segmentID)
+			return fmt.Errorf("segment %s not found", segmentId)
 		}
 		if len(ids) == 0 {
 			return errors.New("WLED state contains no segments")
 		}
 	}
-	response, err := m.SetSegment(true, effect, speedPtr, intensityPtr, colorValues, ids...)
+	response, err := m.SetSegment(on, effect, speedPtr, intensityPtr, colorValues, ids...)
 	if err != nil {
 		return fmt.Errorf("set WLED segments: %w", err)
 	}
@@ -175,7 +229,7 @@ func validateResponse(response string) error {
 }
 
 type stateSegment struct {
-	id  int
+	id  string
 	raw json.RawMessage
 }
 
@@ -207,7 +261,7 @@ func stateSegments(response string) ([]stateSegment, error) {
 		if segment.ID == nil || *segment.ID < 0 {
 			return nil, errors.New("WLED segment has invalid or missing ID")
 		}
-		segments = append(segments, stateSegment{id: *segment.ID, raw: raw})
+		segments = append(segments, stateSegment{id: strconv.Itoa(*segment.ID), raw: raw})
 	}
 	return segments, nil
 }
