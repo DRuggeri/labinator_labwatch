@@ -62,26 +62,7 @@ func CustomPreset(name string, speed string, colors ...string) Preset {
 		setColors := [][]int{}
 		for _, color := range colors {
 			if color != "" {
-				switch strings.ToLower(color) {
-				case "red":
-					setColors = append(setColors, []int{255, 0, 0, 0})
-				case "orange":
-					setColors = append(setColors, []int{255, 165, 0, 0})
-				case "yellow":
-					setColors = append(setColors, []int{255, 255, 0, 0})
-				case "green":
-					setColors = append(setColors, []int{0, 255, 0, 0})
-				case "blue":
-					setColors = append(setColors, []int{0, 0, 255, 0})
-				case "indigo":
-					setColors = append(setColors, []int{75, 0, 130, 0})
-				case "violet":
-					setColors = append(setColors, []int{238, 130, 238, 0})
-				case "white":
-					setColors = append(setColors, []int{255, 255, 255, 255})
-				case "black":
-					setColors = append(setColors, []int{0, 0, 0, 0})
-				}
+				setColors = append(setColors, ToColorArray(color))
 			}
 		}
 		p.Colors = setColors
@@ -97,4 +78,29 @@ func CustomPreset(name string, speed string, colors ...string) Preset {
 		}
 	}
 	return p
+}
+
+func ToColorArray(c string) []int {
+	switch strings.ToLower(c) {
+	case "red":
+		return []int{255, 0, 0, 0}
+	case "orange":
+		return []int{255, 165, 0, 0}
+	case "yellow":
+		return []int{255, 255, 0, 0}
+	case "green":
+		return []int{0, 255, 0, 0}
+	case "blue":
+		return []int{0, 0, 255, 0}
+	case "indigo":
+		return []int{75, 0, 130, 0}
+	case "violet":
+		return []int{238, 130, 238, 0}
+	case "white":
+		return []int{255, 255, 255, 255}
+	case "black":
+		return []int{0, 0, 0, 0}
+	default:
+		return []int{0, 0, 0, 0}
+	}
 }

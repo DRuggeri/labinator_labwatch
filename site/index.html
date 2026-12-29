@@ -457,7 +457,50 @@
 				<section id="system-other">
 					<a onclick="navigateRightWindow('http://boss.local:8080/wifi-setup.html')">Wi-Fi Setup</a><br />
 					<a href="reliabilitytest.html">Reliability Testing</a><br />
-					LEDs &nbsp; <a onclick="sendThenSlide('/wled?action=on', 'system');">On</a> - <a onclick="sendThenSlide('/wled?action=off', 'system');">Off</a><br />
+					<a href="#/led-control">LEDs</a>
+				</section>
+
+				<section id="led-control">
+				    LEDs &nbsp; <a onclick="sendThenSlide('/wled?action=on', 'system');">On</a> - <a onclick="sendThenSlide('/wled?action=off', 'system');">Off</a><br />
+					<a href="#/led-effects">Set LED Effects</a><br />
+					<a href="#/led-speed">Set LED Speed</a><br />
+					<a href="#/led-intensity">Set LED Intensity</a><br />
+					<a href="#/led-colors">Set LED Color</a>
+				</section>
+
+				<section id="led-effects">
+					<a onclick="sendThenSlide('/wled?action=set&effect=solid', 'led-control');">Solid</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&effect=blink', 'led-control');">Blink</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&effect=breathe', 'led-control');">Breathe</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&effect=spin', 'led-control');">Spin</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&effect=heartbeat', 'led-control');">Heartbeat</a><br />
+				</section>
+
+				<section id="led-speed">
+					<a onclick="sendThenSlide('/wled?action=set&speed=0', 'led-control');">X-Slow</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&speed=63', 'led-control');">Slow</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&speed=127', 'led-control');">Medium</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&speed=191', 'led-control');">Fast</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&speed=255', 'led-control');">X-Fast</a><br />
+				</section>
+
+				<section id="led-intensity">
+					<a onclick="sendThenSlide('/wled?action=set&intensity=0', 'led-control');">0%</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&intensity=63', 'led-control');">25%</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&intensity=127', 'led-control');">50%</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&intensity=191', 'led-control');">75%</a><br />
+					<a onclick="sendThenSlide('/wled?action=set&intensity=255', 'led-control');">100%</a><br />
+				</section>
+
+				<section id="led-colors">
+					<a onclick="sendThenSlide('/wled?action=set&color=red,black,black', 'led-control');"><span style="color: red;">Red</span></a> - 
+					<a onclick="sendThenSlide('/wled?action=set&color=orange,black,black', 'led-control');"><span style="color: orange;">Orange</span></a><br />
+					<a onclick="sendThenSlide('/wled?action=set&color=yellow,black,black', 'led-control');"><span style="color: yellow;">Yellow</span></a> - 
+					<a onclick="sendThenSlide('/wled?action=set&color=green,black,black', 'led-control');"><span style="color: green;">Green</span></a><br />
+					<a onclick="sendThenSlide('/wled?action=set&color=blue,black,black', 'led-control');"><span style="color: blue;">Blue</span></a> - 
+					<a onclick="sendThenSlide('/wled?action=set&color=indigo,black,black', 'led-control');"><span style="color: indigo;">Indigo</span></a><br />
+					<a onclick="sendThenSlide('/wled?action=set&color=violet,black,black', 'led-control');"><span style="color: violet;">Violet</span></a> - 
+					<a onclick="sendThenSlide('/wled?action=set&color=white,black,black', 'led-control');"><span style="color: white;">White</span></a>
 				</section>
 			</div>
 		</div>

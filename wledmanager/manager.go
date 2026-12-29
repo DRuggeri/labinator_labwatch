@@ -263,8 +263,14 @@ func (m *WLEDManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if color := r.URL.Query().Get("color"); color != "" {
 			var colorValues [][]int
 			if err := json.Unmarshal([]byte(color), &colorValues); err != nil {
-				http.Error(w, fmt.Sprintf("invalid colors: %v", err), http.StatusBadRequest)
-				return
+				for _, c := range strings.Split(color, ",") {
+					if c != "" {
+						colorValues = append(colorValues, ToColorArray(c))
+					}
+				}
+				if len(colorValues) == 0 {
+					colorValues = [][]int{ToColorArray("black"), ToColorArray("black"), ToColorArray("black")}
+				}
 			}
 			segmentState.Color = colorValues
 		}
@@ -281,16 +287,18 @@ func (m *WLEDManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				state.On = boolPtr(parsed)
 			}
 		}
-		if segment := r.URL.Query().Get("segment"); segment != "" {
-			segments := strings.Split(segment, ",")
-			if len(segments) > 0 {
-				for _, seg := range segments {
-					segCopy := segmentState
-					id := parseSegment(seg)
-					if id != -1 {
-						segCopy.ID = id
-						state.Segments = append(state.Segments, segCopy)
-					}
+		segment := r.URL.Query().Get("segment")
+		if segment == "all" || segment == "" {
+			segment = "leftmonitor,rightmonitor,statusinator,node1,node2,node3,node4,node5,node6"
+		}
+		segments := strings.Split(segment, ",")
+		if len(segments) > 0 {
+			for _, seg := range segments {
+				segCopy := segmentState
+				id := parseSegment(seg)
+				if id != -1 {
+					segCopy.ID = id
+					state.Segments = append(state.Segments, segCopy)
 				}
 			}
 		}
