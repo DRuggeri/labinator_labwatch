@@ -58,6 +58,10 @@
 	    transform: translate(-50%,-50%);
 	    width: 75%;
 	}
+    .victory {
+        height: 50vh;
+        width: auto;
+    }
 	</style>
 	<script src="js/boss.js"></script>
 	<script>
@@ -86,7 +90,7 @@
                     <p class="fragment singular" data-autoslide="5000">Labinator is slow, so it can take a while</p>
                     <p class="fragment singular" data-autoslide="5000">A cluster could need more than 70 keys</p>
                     <p class="fragment singular" data-autoslide="120000">The tokens are useless after 24 hours</p>
-		    <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
+		            <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
                 </section>
                 <section id="disk wipe" data-autoslide="50">
                     <h3>Wiping Disks</h3>
@@ -118,7 +122,7 @@
                     <p class="fragment singular" data-autoslide="5000">It doesn't get installed on the boxes</p>
                     <p class="fragment singular" data-autoslide="5000">Boss will be informed when it is done wiping</p>
                     <p class="fragment singular" data-autoslide="120000">It should be done pretty soon</p>
-		    <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
+		            <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
                 </section>
                 <section id="powerup">
                     <h3>Power Is On!</h3>
@@ -157,7 +161,7 @@
                     <p class="fragment singular" data-autoslide="5000">Talos VM disk images are pulled in advance</p>
                     <p class="fragment singular" data-autoslide="5000">Labwatch will start VMs on the hypervisors</p>
                     <p class="fragment singular" data-autoslide="120000">Hypervisors should be up soon</p>
-		    <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
+		            <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
                 </section>
                 <section id="booting-nodes" data-autoslide="50">
                     <h3>Booting Nodes</h3>
@@ -191,7 +195,7 @@
                     <p class="fragment singular" data-autoslide="5000">One node needs to be bootstrapped first</p>
                     <p class="fragment singular" data-autoslide="5000">After first bootstrap, the cluster forms</p>
                     <p class="fragment singular" data-autoslide="120000">We will bootstrap soon now</p>
-		    <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
+		            <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
                 </section>
                 <section id="bootstrapping" data-autoslide="50">
                     <h3>Bootstrapping</h3>
@@ -206,7 +210,7 @@
                     <p class="fragment singular" data-autoslide="5000">All nodes support read operations</p>
                     <p class="fragment singular" data-autoslide="5000">The cluster settles with workers and CP nodes</p>
                     <p class="fragment singular" data-autoslide="120000">We are just about there</p>
-		    <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
+		            <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
                 </section>
                 <section id="finalizing" data-autoslide="50">
                     <h3>Finalizing</h3>
@@ -245,7 +249,7 @@
                     <p class="fragment singular" data-autoslide="5000">This is the K8S view rather than the node</p>
                     <p class="fragment singular" data-autoslide="10000">Having both lets us see scheduling pressure</p>
                     <p class="fragment singular" data-autoslide="120000">We're almost done deploying</p>
-		    <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
+		            <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
                 </section>
                 <section id="starting" data-autoslide="50">
                     <h3>Starting</h3>
@@ -260,12 +264,14 @@
                     <p class="fragment singular" data-autoslide="5000">coredns provides cluster DNS resolution</p>
                     <p class="fragment singular" data-autoslide="2000">It forwards non-cluster queries externally</p>
                     <p class="fragment singular" data-autoslide="120000">Almost there - not much more to do</p>
-		    <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
+		            <p class="fragment singular toolong" data-autoslide="99990000">☠️ It's taking too long! ☠️<br /><img src="assets/waiting.gif"></img></p>
                 </section>
-                <section id="done" data-state="doneSlide">
-                    <h3>Done!</h3>
-                    <p class="fragment" data-autoslide="1000">We are all set!</p>
-                    <p>Heading back to <a href="/#labs">landing</a></p>
+                <section id="done" data-state="doneSlide" data-autoslide="50">
+                    <h3>Victory is mine!</h3>
+                    <p class="fragment" data-autoslide="1000"><img class="victory" src="random-victory-gif"></img></p>
+                    <p class="fragment singular" data-autoslide="5000">The lab is done setting up!</a></p>
+                    <p class="fragment singular" data-autoslide="10000">You can <a href="/#labs">start a new one</a> or <a href="/#chaos">inject chaos</a></p>
+                    <p class="fragment singular" data-autoslide="99990000">Heading back to <a href="/#labs">landing</a></p>
                 </section>
                 <section id="failure" data-background-image="assets/fire.gif">
                     <h2 style="color:red;">☠️ARGHHH!☠️</h2>
@@ -359,7 +365,7 @@
 
             Reveal.addEventListener('doneSlide', async function() {
 				//await navigateRightWindow('https://boss.local:3000/grafana/d/k8s_views_global/kubernetes-views-global?kiosk=true&orgId=1&from=now-1h&to=now&timezone=browser&var-datasource=prometheus&var-cluster=&var-resolution=30s&refresh=30s');
-                await new Promise(r => setTimeout(r, 2000));
+                await new Promise(r => setTimeout(r, 18000));
                 window.location.replace('http://boss.local:8080/index.html#chaos');
 			});
 		</script>

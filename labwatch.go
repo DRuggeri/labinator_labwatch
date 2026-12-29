@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/exec"
@@ -562,6 +563,20 @@ func main() {
 		log.Error("failed to set up site", "error", err.Error())
 		os.Exit(1)
 	}
+
+	victoryGifs := []string{}
+	if entries, err := fs.ReadDir(fsys, "assets/victory"); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				victoryGifs = append(victoryGifs, "assets/victory/"+entry.Name())
+			}
+		}
+	} else {
+		log.Error("failed to read victory gifs directory", "error", err.Error())
+	}
+	mux.HandleFunc("/random-victory-gif", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, victoryGifs[rand.Intn(len(victoryGifs))], http.StatusFound)
+	})
 
 	fileServer := http.FileServer(http.FS(fsys))
 	mux.Handle("/", fileServer)
