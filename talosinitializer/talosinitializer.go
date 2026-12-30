@@ -143,6 +143,16 @@ func (i *TalosInitializer) GetTalosNodeNames(scenario string) (map[string]string
 	return names, nil
 }
 
+// GetScenarioConfig returns a copy of the configured scenario.
+func (i *TalosInitializer) GetScenarioConfig(scenario string) (ScenarioConfig, error) {
+	config, ok := i.scenarioConfig[scenario]
+	if !ok {
+		return ScenarioConfig{}, fmt.Errorf("scenario %q does not exist", scenario)
+	}
+	config.Nodes = maps.Clone(config.Nodes)
+	return config, nil
+}
+
 func (i *TalosInitializer) GetWatchEndpoints(scenario string) ([]string, error) {
 	endpoints := []string{}
 	config, ok := i.scenarioConfig[scenario]

@@ -249,12 +249,41 @@ func (w *OtelFileWatcher) Watch(controlContext context.Context, eventChan chan<-
 	}()
 
 	// Event forwarding loop
-	lastStatusUpdate := time.Now()
+	var lastStatusUpdate time.Time
+	var pendingStats *common.LogStats
+	var statsTimer *time.Timer
+	var statsTimerC <-chan time.Time
+	scheduleStats := func(delay time.Duration) {
+		if statsTimerC == nil {
+			statsTimer = time.NewTimer(delay)
+			statsTimerC = statsTimer.C
+		}
+	}
+	flushStats := func() {
+		if pendingStats == nil {
+			return
+		}
+		if delay := time.Until(lastStatusUpdate.Add(statUpdateThrottle)); delay > 0 {
+			scheduleStats(delay)
+			return
+		}
+		select {
+		case statChan <- *pendingStats:
+			lastStatusUpdate = time.Now()
+			pendingStats = nil
+		default:
+			w.log.Warn("stats channel full, retrying latest stats")
+			scheduleStats(statUpdateThrottle)
+		}
+	}
 	droppedEvents := 0
 	dropWarnTime := time.Now()
 	for {
 		select {
 		case <-controlContext.Done():
+			if statsTimer != nil {
+				statsTimer.Stop()
+			}
 			if w.currentFile != nil {
 				w.currentFile.Close()
 			}
@@ -290,29 +319,11 @@ func (w *OtelFileWatcher) Watch(controlContext context.Context, eventChan chan<-
 				droppedEvents = 0
 			}
 		case stats := <-w.internalStatChan:
-			if time.Since(lastStatusUpdate) < statUpdateThrottle {
-				// Throttle stats updates - skip this update
-			} else {
-				lastStatusUpdate = time.Now()
-				select {
-				case statChan <- stats:
-					if w.trace {
-						w.log.Debug("forwarded stats to main channel")
-					}
-				default:
-					w.log.Warn("stats channel full, dropping stats")
-				}
-			}
-			// Drain any additional stats to avoid blocking
-		DrainStats:
-			for {
-				select {
-				case <-w.internalStatChan:
-					// Discard additional stats since we already sent one recently
-				default:
-					break DrainStats
-				}
-			}
+			pendingStats = &stats
+			flushStats()
+		case <-statsTimerC:
+			statsTimerC = nil
+			flushStats()
 		}
 	}
 }

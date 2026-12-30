@@ -3,13 +3,76 @@ package otelfile
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/DRuggeri/labwatch/watchers/common"
 )
+
+func TestWatcherForwardsTrailingStats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := NewOtelFileWatcher(ctx, path, false, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := make(chan common.LogStats, 1)
+	go w.Watch(ctx, make(chan common.LogEvent, 1), stats)
+	w.internalStatChan <- common.LogStats{NumMessages: 1}
+	select {
+	case got := <-stats:
+		if got.NumMessages != 1 {
+			t.Fatalf("first stats = %d", got.NumMessages)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first stats not delivered")
+	}
+	w.internalStatChan <- common.LogStats{NumMessages: 2}
+	w.internalStatChan <- common.LogStats{NumMessages: 3}
+	select {
+	case got := <-stats:
+		if got.NumMessages != 3 {
+			t.Fatalf("trailing stats = %d, want 3", got.NumMessages)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("trailing stats not delivered")
+	}
+}
+
+func TestWatcherRetriesLatestStatsWhenOutputFull(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.log")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w, err := NewOtelFileWatcher(ctx, path, false, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := make(chan common.LogStats, 1)
+	stats <- common.LogStats{NumMessages: -1}
+	go w.Watch(ctx, make(chan common.LogEvent, 1), stats)
+	w.internalStatChan <- common.LogStats{NumMessages: 1}
+	w.internalStatChan <- common.LogStats{NumMessages: 2}
+	<-stats
+	select {
+	case got := <-stats:
+		if got.NumMessages != 2 {
+			t.Fatalf("retried stats = %d, want 2", got.NumMessages)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("latest stats not retried")
+	}
+}
 
 func TestOtelFileWatcher_normalizeEvents(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{

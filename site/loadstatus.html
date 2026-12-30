@@ -28,16 +28,16 @@
         }
         div.labnode {
             border: 1px solid #686868;
-            margin: 10px;
+            margin: 5px;
             padding: 10px;
         }
         div.virtual {
             background-color: #444444;
-            margin: 5px;
-            padding: 5px;
+            margin: -1px;
+            padding: 4px;
             border: 1px solid #888888;
         }
-        div.node.down {
+        div.node.down, div.node.unknown {
             filter: brightness(50%);
         }
         div.node.booting {
@@ -77,7 +77,7 @@
             padding: 3px;
             min-width: 1em;
         }
-        div.down > span.number, div.booting > span.number {
+        div.down > span.number, div.booting > span.number, div.unknown > span.number {
             display: none;
         }
         div.booted > span.number {
@@ -87,7 +87,7 @@
         span.boot-state {
             margin-left: 5px;
         }
-        div.down > span.boot-state, div.booting > span.boot-state {
+        div.down > span.boot-state, div.booting > span.boot-state, div.unknown > span.boot-state {
             display: inline;
         }
         div.booted > span.boot-state {
@@ -404,8 +404,10 @@
         var lastStatus = {}
         var statusContainers = {}
         var labNodes = {}
-        var lastBootState = {}
-        var lastNodeState = {}
+        var lastServers = {}
+        var lastView = null
+        var topologyKey = null
+        var nodeElements = {}
         
         // Cache elements that get updated frequently via WebSocket messages
         const statusElements = {
@@ -514,13 +516,14 @@
         function toggleFilter(filterType) {
             filters[filterType] = !filters[filterType];
             updateFilterVisualState(filterType);
-            updateNodeContainerCounts(statusContainers);
+            renderPodCounts();
         }
 
         // Initialize filter states
         updateFilterVisualState()
 
         function updateNodeHitCounts(counts) {
+            lastServers = counts || {}
             var update = {}
 
             // Nodes we saw after reading config
@@ -529,11 +532,11 @@
             }
 
             // Counts from the loadinfo server
-            for (const [containerName, hitCounts] of Object.entries(counts)) {
+            for (const [containerName, hitCounts] of Object.entries(lastServers)) {
                 // Married up to the information from statusContainers
-                containerInfo = statusContainers[containerName]
+                const containerInfo = statusContainers[containerName]
                 if (containerInfo != null) {
-                    nodeName = containerInfo['Node']
+                    const nodeName = containerInfo['node']
                     if (update[nodeName] != null) {
                         update[nodeName] += hitCounts.OK
                     }
@@ -547,151 +550,22 @@
             }
         }
 
-        function updateNodeStatus(ports, loginfo) {
-            if (ports == null ) return
-            if (loginfo == null ) return
-
-            thisNodeState = {}
-
-            for (const [combo, nodeUp] of Object.entries(ports)) {
-                const [ip, port] = combo.split(':')
-                thisNodeState[ip] = nodeUp
-                nodeEl = ip2NodeElement[ip]
-
-                if (nodeEl == null) continue
-                // Overall change in status - affects all the spans
-                if (lastNodeState[ip] != nodeUp) {
-                    console.log('node %s changed state %s', ip, nodeUp)
-           
-                    if (nodeUp) {
-                        nodeEl.classList.add('booted')
-                        nodeEl.classList.remove('booting')
-                        nodeEl.classList.remove('down')
-                    } else {
-                        nodeEl.classList.remove('booted')
-                        nodeEl.classList.remove('booting')
-                        nodeEl.classList.add('down')
-                        lastBootState[ip] = {
-                            DHCPServed: false,
-                            ChainServed: false,
-                            AssetsServed: false,
-                        }
-                    }
-                } else {
-                    // Look for smaller changes in the booting nodes
-                    if (lastBootState[ip] == null) {
-                        lastBootState[ip] = {
-                            DHCPServed: false,
-                            ChainServed: false,
-                            AssetsServed: false,
-                        }
-                    }
-
-                    const states = ['DHCPServed', 'ChainServed', 'AssetsServed']
-                    states.forEach(state => {
-                        for (const [logIp, num] of Object.entries(loginfo[state])) {
-                            tmp = num > 0
-
-                            if (lastBootState[logIp] == null) {
-                                lastBootState[logIp] = {
-                                    DHCPServed: false,
-                                    ChainServed: false,
-                                    AssetsServed: false,
-                                }
-                            }
-
-                            if (!nodeUp && (
-                                    lastBootState[ip]['DHCPServed'] ||
-                                    lastBootState[ip]['ChainServed'] ||
-                                    lastBootState[ip]['AssetsServed']
-                                )) {
-                                nodeEl.classList.add('booting')
-                                nodeEl.classList.remove('down')
-                                nodeEl.classList.remove('booted')
-                            }
-
-                            if(tmp != lastBootState[logIp][state]) {
-                                el = document.getElementById(state + '-' + logIp)
-                                if (el != null) {
-                                    if (tmp) {
-                                        el.classList.remove('booting-wait')
-                                        el.classList.add('booting-done')
-                                    } else {
-                                        el.classList.remove('booting-done')
-                                        el.classList.add('booting-wait')
-                                    }
-                                }
-                                lastBootState[logIp][state] = tmp
-                            }
-                        }
-                    })
+        function renderPodCounts() {
+            if (!lastView) return
+            for (const node of lastView.nodes || []) {
+                const elements = labNodes[node.name]
+                if (!elements) continue
+                let ok = 0, nok = 0
+                for (const [category, counts] of Object.entries(node.pods || {})) {
+                    if (category !== 'default' && !filters[category]) continue
+                    ok += counts.running
+                    nok += counts.other
                 }
+                updateSpanValue(elements.ok, ok)
+                updateSpanValue(elements.nok, nok)
             }
-            lastNodeState = thisNodeState
-        }
-
-        function updateNodeContainerCounts(containers) {
-            if (containers == null ) {
-                for (const [nodeName, v] of Object.entries(labNodes)) {
-                    labNodes[nodeName].ok.innerHTML = 0
-                    labNodes[nodeName].nok.innerHTML = 0
-                }
-                return
-            }
-
-            statusContainers = containers
-            var clientCount = 0
-            var serverCount = 0
-            var update = {}
-
-            // Nodes we saw after reading config
-            for (const [nodeName, v] of Object.entries(labNodes)) {
-               update[nodeName] = {ok: 0, nok: 0}
-            }
-
-            for (const [podName, podInfo] of Object.entries(containers)) {
-                nodeName = podInfo['node']
-
-                switch(podInfo['namespace']) {
-                case 'default':
-                    if (podName.startsWith('counterclient')) {
-                        clientCount += 1
-                        if (!filters['clients']) { continue }
-                    } else if (podName.startsWith('counterserver')) {
-                        serverCount += 1
-                        if (!filters['servers']) { continue }
-                    }
-                    break
-                case 'kube-prometheus-stack':
-                    if (!filters['monitoring']) { continue }
-                    break
-                case 'kube-system':
-                    if (!filters['system']) { continue }
-                    break
-                default:
-                    if (!filters['other']) { continue }
-                    break
-                }
-                
-
-                if (update[nodeName] != null) {
-                    if (podInfo['status'] == 'Running') {
-                        update[nodeName].ok += 1
-                    } else {
-                        update[nodeName].nok += 1
-                    }
-                }
-            }
-
-            for (const [nodeName, counts] of Object.entries(update)) {
-                if (labNodes[nodeName] != null) {
-                    updateSpanValue(labNodes[nodeName].ok, counts.ok)
-                    updateSpanValue(labNodes[nodeName].nok, counts.nok)
-                }
-            }
-
-            updateSpanValue(document.getElementById('clientContainerCount'), clientCount)
-            updateSpanValue(document.getElementById('serverContainerCount'), serverCount)
+            updateSpanValue(domElements.clientContainerCount, lastView.clients)
+            updateSpanValue(domElements.serverContainerCount, lastView.servers)
         }
 
         // Function to create Kubernetes SVG inline
@@ -727,26 +601,73 @@
             return svg;
         }
 
-        function updateKubernetesStatus(kubernetesNodes) {
-            if (!kubernetesNodes) {
-                return;
-            }
-
-            // Update kubernetes icons based on node status using node2ip lookup
-            for (const [nodeName, nodeInfo] of Object.entries(kubernetesNodes)) {
-                const nodeIp = node2ip[nodeName];
-                
-                if (nodeIp) {
-                    const kubernetesSpan = document.getElementById('Kubernetes-' + nodeIp);
-                    if (kubernetesSpan) {
-                        if (nodeInfo.ready && nodeInfo.status === 'Ready') {
-                            kubernetesSpan.className = 'kubernetes-state kubernetes-ready';
-                        } else {
-                            kubernetesSpan.className = 'kubernetes-state kubernetes-error';
-                        }
+        function renderLabView(view) {
+            if (!view) return
+            lastView = view
+            const nodes = view.nodes || []
+            const key = JSON.stringify([view.scenario, nodes.map(n => [n.name, n.ip, n.type, n.slot, n.hypervisor])])
+            if (key !== topologyKey) {
+                topologyKey = key
+                labNodes = {}
+                nodeElements = {}
+                for (const slot of ['node1', 'node2', 'node3', 'node4', 'node5', 'node6']) {
+                    const element = document.getElementById(slot)
+                    if (element) element.replaceChildren()
+                }
+                for (const node of [...nodes.filter(n => n.type !== 'virtual'), ...nodes.filter(n => n.type === 'virtual')]) {
+                    const parent = node.type === 'virtual'
+                        ? nodeElements[node.hypervisor]?.element
+                        : document.getElementById(node.slot)
+                    if (!parent) {
+                        console.error('Missing parent for node', node.name)
+                        continue
                     }
+                    const element = document.createElement('div')
+                    const name = document.createElement('span')
+                    name.className = 'nodename'
+                    name.textContent = node.name
+                    element.appendChild(name)
+                    const boot = {}
+                    for (const [field, icon] of [['dhcp', '🌐'], ['chain', '🔗'], ['assets', '🚀']]) {
+                        const span = document.createElement('span')
+                        span.textContent = icon
+                        element.appendChild(span)
+                        boot[field] = span
+                    }
+                    let kubernetes = null
+                    if (node.type !== 'hypervisor') {
+                        kubernetes = document.createElement('span')
+                        kubernetes.appendChild(createKubernetesSVG())
+                        element.appendChild(kubernetes)
+                        const counts = {}
+                        for (const field of ['ok', 'nok', 'hits']) {
+                            const span = document.createElement('span')
+                            span.className = 'number ' + field
+                            span.textContent = '0'
+                            if (field !== 'hits') span.setAttribute('data-highlight-changes', 'true')
+                            element.appendChild(span)
+                            counts[field] = span
+                        }
+                        labNodes[node.name] = counts
+                    }
+                    parent.appendChild(element)
+                    nodeElements[node.name] = {element, boot, kubernetes}
                 }
             }
+            for (const node of nodes) {
+                const elements = nodeElements[node.name]
+                if (!elements) continue
+                elements.element.className = node.type + ' node ' + node.state
+                for (const [field, span] of Object.entries(elements.boot)) {
+                    span.className = 'boot-state ' + (node.boot[field] ? 'booting-done' : 'booting-wait')
+                }
+                if (elements.kubernetes) {
+                    const state = node.kubernetes === 'ready' ? 'ready' :
+                        node.kubernetes === 'not-ready' ? 'error' : 'wait'
+                    elements.kubernetes.className = 'kubernetes-state kubernetes-' + state
+                }
+            }
+            renderPodCounts()
         }
     </script>
 
@@ -863,125 +784,6 @@
     </script>
 
     <script>
-        fetch('/scenarios?current=true')
-        .then(response => response.json())
-        .then(cfg => {
-            console.log("config: %o", cfg)
-
-            ip2HypervisorName = {}
-            ip2NodeElement = {}
-            node2ip = {}
-
-            const hostTypes = [ 'physical', 'hypervisor', 'virtual' ]
-            hostTypes.forEach(type => {
-                for (let key in cfg['nodes']) {
-                    if (!cfg['nodes'].hasOwnProperty(key)) {
-                        continue
-                    }
-                    node = cfg['nodes'][key]
-
-                    if (node['type'] !== type) {
-                        continue
-                    }
-                    
-                    var parent
-                    var hasContainers = false
-                    switch(type) {
-                    case 'physical':
-                        parent = document.getElementById(node['nodename'])
-                        hasContainers = true
-                        break;
-                    case 'hypervisor':
-                        ip2HypervisorName[node['ip']] = node['name']
-                        parent = document.getElementById(node['nodename'])
-                        break;
-                    case 'virtual':
-                        hypervisorName = ip2HypervisorName[node['hypervisor']['ip']]
-                        parent = document.getElementById(hypervisorName)
-                        hasContainers = true
-                        break;
-                    }
-
-                    newDiv = document.createElement('div')
-                    newDiv.setAttribute('id', node['name'])
-                    newDiv.classList.add(type, 'node')
-                    ip2NodeElement[node['ip']] = newDiv
-                    node2ip[node['name']] = node['ip']
-
-                    newSpan = document.createElement('span')
-                    newSpan.className = 'nodename'
-                    newSpan.innerHTML = node['name']
-                    newDiv.appendChild(newSpan)
-
-                    newSpan = document.createElement('span')
-                    newSpan.setAttribute('id', 'DHCPServed-' + node['ip'])
-                    newSpan.className = 'boot-state booting-wait'
-                    newSpan.innerHTML = '🌐'
-                    newDiv.appendChild(newSpan)
-
-                    newSpan = document.createElement('span')
-                    newSpan.setAttribute('id', 'ChainServed-' + node['ip'])
-                    newSpan.className = 'boot-state booting-wait'
-                    newSpan.innerHTML = '🔗'
-                    newDiv.appendChild(newSpan)
-
-                    newSpan = document.createElement('span')
-                    newSpan.setAttribute('id', 'AssetsServed-' + node['ip'])
-                    newSpan.className = 'boot-state booting-wait'
-                    newSpan.innerHTML = '🚀'
-                    newDiv.appendChild(newSpan)
-
-                    /*
-                    newSpan = document.createElement('span')
-                    newSpan.className = 'type'
-                    newSpan.innerHTML = " (" + type + ")"
-                    newDiv.appendChild(newSpan)
-                    */
-
-                    if (hasContainers) {
-                        newSpan = document.createElement('span')
-                        newSpan.setAttribute('id', 'Kubernetes-' + node['ip'])
-                        newSpan.className = 'kubernetes-state kubernetes-wait'
-                        newSpan.appendChild(createKubernetesSVG())
-                        newDiv.appendChild(newSpan)
-
-                        okSpan = document.createElement('span')
-                        okSpan.setAttribute('id', node['name'] + "-ok")
-                        okSpan.setAttribute('data-highlight-changes', 'true')
-                        okSpan.className = 'number ok'
-                        okSpan.innerHTML = 0
-                        newDiv.appendChild(okSpan)
-
-                        nokSpan = document.createElement('span')
-                        nokSpan.setAttribute('id', node['name'] + "-nok")
-                        okSpan.setAttribute('data-highlight-changes', 'true')
-                        nokSpan.className = 'number nok'
-                        nokSpan.innerHTML = 0
-                        newDiv.appendChild(nokSpan)
-
-                        hitSpan = document.createElement('span')
-                        hitSpan.setAttribute('id', node['name'] + "-hits")
-                        hitSpan.className = 'number hits'
-                        hitSpan.innerHTML = 0
-                        newDiv.appendChild(hitSpan)
-
-                        labNodes[node['name']] = {
-                            'ok': okSpan,
-                            'nok': nokSpan,
-                            'hits': hitSpan,
-                        }
-                    }
-
-                    parent.appendChild(newDiv)
-                }            
-            });
-        })
-        .catch(error => {
-            console.error('Error fetching scenario:', error);
-        });
-    </script>
-
-    <script>
         let statusSocket;
 
         function connectStatusSocket() {
@@ -1052,20 +854,9 @@
                     }
 
                     lastStatus = status
-                    updateNodeStatus(status['ports'], status['logs'])
-                    
-                    if (status['kubernetes'] && status['kubernetes']['pods']) {
-                        updateNodeContainerCounts(status['kubernetes']['pods']);
-                    } else {
-                        updateNodeContainerCounts(null);
-                    }
-
-                    // Update kubernetes icon colors based on node status
-                    if (status['kubernetes'] && status['kubernetes']['nodes']) {
-                        updateKubernetesStatus(status['kubernetes']['nodes']);
-                    } else {
-                        updateKubernetesStatus(null);
-                    }
+                    statusContainers = status['kubernetes']?.['pods'] || {}
+                    renderLabView(status['labView'])
+                    updateNodeHitCounts(lastServers)
                 } catch (error) {
                     console.log("Failed parsing JSON from status server:", error)
                 }

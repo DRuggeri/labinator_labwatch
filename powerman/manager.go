@@ -128,6 +128,7 @@ func (m *PowerManager) internalWatch() {
 
 func (m *PowerManager) Watch(controlContext context.Context, resultChan chan<- PowerStatus) {
 	curStatus := PowerStatus{}
+	sent := false
 	for {
 		select {
 		case <-controlContext.Done():
@@ -136,10 +137,11 @@ func (m *PowerManager) Watch(controlContext context.Context, resultChan chan<- P
 			// Not ready to read from control channel - carry on
 		}
 
-		if m.status.P1 != curStatus.P1 || m.status.P2 != curStatus.P2 || m.status.P3 != curStatus.P3 || m.status.P4 != curStatus.P4 ||
+		if !sent || m.status.P1 != curStatus.P1 || m.status.P2 != curStatus.P2 || m.status.P3 != curStatus.P3 || m.status.P4 != curStatus.P4 ||
 			m.status.P5 != curStatus.P5 || m.status.P6 != curStatus.P6 || m.status.P7 != curStatus.P7 || m.status.P8 != curStatus.P8 {
 			resultChan <- m.status
 			curStatus = m.status
+			sent = true
 		}
 
 		time.Sleep(sleepDuration)

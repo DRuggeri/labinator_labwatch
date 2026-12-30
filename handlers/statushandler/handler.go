@@ -151,7 +151,8 @@ func (h *StatusSendHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case status := <-thisChan:
+		case <-thisChan:
+			status := h.watcher.GetCurrentStatus()
 			safeCopy := status.Clone()
 			data, _ := json.Marshal(safeCopy)
 			conn.SetWriteDeadline(time.Now().Add(2 * time.Second))

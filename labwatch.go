@@ -237,7 +237,7 @@ func main() {
 
 	cbWatcher, _ := callbacks.NewCallbackWatcher(mainCtx, log)
 
-	watcherCancel, err := startWatchers(mainCtx, cfg, activeLab, pMan, sMan, wledManager, cbWatcher, nil, statusWatcher, eventReceiveHandler, log)
+	watcherCancel, err := startWatchers(mainCtx, cfg, activeLab, pMan, sMan, wledManager, cbWatcher, nil, initializer, statusWatcher, eventReceiveHandler, log)
 	if err != nil {
 		log.Error("failed to start watchers", "error", err.Error())
 		os.Exit(1)
@@ -276,7 +276,7 @@ func main() {
 		cbWatcher.Reset()
 		statusWatcher.ResetStatus()
 		loadWatcher.Reset()
-		watcherCancel, err = startWatchers(mainCtx, cfg, activeLab, pMan, sMan, wledManager, cbWatcher, initializer, statusWatcher, eventReceiveHandler, log)
+		watcherCancel, err = startWatchers(mainCtx, cfg, activeLab, pMan, sMan, wledManager, cbWatcher, initializer, initializer, statusWatcher, eventReceiveHandler, log)
 		if err != nil {
 			log.Error("failed to restart watchers", "error", err.Error())
 			os.Exit(1)
@@ -618,7 +618,7 @@ func main() {
 	log.With("operation", "main", "error", err.Error()).Info("shutting down")
 }
 
-func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *powerman.PowerManager, sMan *switchman.SwitchManager, wMan *wledmanager.WLEDManager, cbWatcher *callbacks.CallbackWatcher, initializer *talosinitializer.TalosInitializer, statusReceiveHandler *statushandler.StatusWatcher, eventReceiveHandler *eventhandler.EventReceiveHandler, log *slog.Logger) (context.CancelFunc, error) {
+func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *powerman.PowerManager, sMan *switchman.SwitchManager, wMan *wledmanager.WLEDManager, cbWatcher *callbacks.CallbackWatcher, initializer, scenarioSource *talosinitializer.TalosInitializer, statusReceiveHandler *statushandler.StatusWatcher, eventReceiveHandler *eventhandler.EventReceiveHandler, log *slog.Logger) (context.CancelFunc, error) {
 	log = log.With("operation", "startWatchers")
 
 	var err error
@@ -627,6 +627,33 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 	var iInfo <-chan talosinitializer.InitializerStatus
 	var cbStatus <-chan callbacks.CallbackStatus
 	endpoints := []string{}
+
+	scenario := lab
+	if scenario == "" {
+		scenario = scenarioSource.GetLastLab()
+	}
+	scenarioConfig := talosinitializer.ScenarioConfig{}
+	if scenario != "" {
+		scenarioConfig, err = scenarioSource.GetScenarioConfig(scenario)
+		if err != nil {
+			if lab != "" {
+				return nil, err
+			}
+			log.Warn("cannot load last scenario for lab view", "scenario", scenario, "error", err)
+			scenario = ""
+		}
+	}
+	projection, err := newLabProjection(scenario, scenarioConfig)
+	if err != nil {
+		if lab != "" {
+			return nil, fmt.Errorf("building lab view: %w", err)
+		}
+		log.Warn("cannot build lab view for last scenario", "scenario", scenario, "error", err)
+		projection, err = newLabProjection("", talosinitializer.ScenarioConfig{})
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	if cbWatcher != nil {
 		cbStatus = cbWatcher.GetStatusUpdateChan()
@@ -720,6 +747,10 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 
 	log = log.With("operation", "watchloop")
 
+	initialStatus := statusReceiveHandler.GetCurrentStatus()
+	initialStatus.LabView = projection.view
+	statusReceiveHandler.UpdateStatus(initialStatus)
+
 	// Dedicated event processing for high-throughput event handling
 	go func() {
 		eventBatch := make([]common.LogEvent, 0, 100) // Reuse slice to reduce allocations
@@ -762,7 +793,9 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 	}()
 
 	// Main status update loop
+	statusLoopDone := make(chan struct{})
 	go func() {
+		defer close(statusLoopDone)
 		for {
 			broadcastStatusUpdate := false
 			var updatedStatus common.LabStatus
@@ -800,6 +833,7 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 				}
 			case p, ok := <-pInfo:
 				if ok {
+					projection.updatePower(p)
 					updatedStatus = statusReceiveHandler.GetCurrentStatus()
 
 					// Power changed - ensure node status matches ("" is unknown state, which is ignored)
@@ -875,6 +909,7 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 				}
 			case k, ok := <-kubeInfo:
 				if ok {
+					projection.updateKubernetes(k)
 					updatedStatus = statusReceiveHandler.GetCurrentStatus()
 					updatedStatus.Kubernetes = k
 					broadcastStatusUpdate = true
@@ -901,6 +936,7 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 				}
 			case p, ok := <-portInfo:
 				if ok {
+					projection.updatePorts(p)
 					updatedStatus = statusReceiveHandler.GetCurrentStatus()
 					updatedStatus.Ports = p
 					broadcastStatusUpdate = true
@@ -918,6 +954,7 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 				}
 			case s, ok := <-stats:
 				if ok {
+					projection.updateLogs(s)
 					updatedStatus = statusReceiveHandler.GetCurrentStatus()
 					updatedStatus.Logs = s
 					broadcastStatusUpdate = true
@@ -927,11 +964,15 @@ func startWatchers(ctx context.Context, cfg LabwatchConfig, lab string, pMan *po
 			}
 
 			if broadcastStatusUpdate {
+				updatedStatus.LabView = projection.view
 				statusReceiveHandler.UpdateStatus(updatedStatus)
 			}
 		}
 	}()
 	log.Info("watchers started", "iInfo", iInfo)
 
-	return cancel, nil
+	return func() {
+		cancel()
+		<-statusLoopDone
+	}, nil
 }

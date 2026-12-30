@@ -20,6 +20,7 @@ import (
 type LabStatus struct {
 	Initializer talosinitializer.InitializerStatus `json:"initializer"`
 	NodeStatus  labnodestatus.LabNodeStatus        `json:"nodeStatus"`
+	LabView     labnodestatus.LabView              `json:"labView"`
 	Kubernetes  kubernetes.KubeStatus              `json:"kubernetes"`
 	Talos       map[string]talos.NodeStatus        `json:"talos"`
 	Power       powerman.PowerStatus               `json:"power"`
@@ -35,6 +36,7 @@ func (ls *LabStatus) Clone() LabStatus {
 	clone := *ls
 
 	clone.Initializer = ls.Initializer.Clone()
+	clone.LabView = ls.LabView.Clone()
 
 	clone.Kubernetes = kubernetes.KubeStatus{
 		Pods:  maps.Clone(ls.Kubernetes.Pods),
